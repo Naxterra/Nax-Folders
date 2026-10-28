@@ -1,0 +1,284 @@
+using NaxFolders.Core.Model;
+using NaxFolders.Core.Storage;
+
+namespace NaxFolders.Core.Layout;
+
+/// <summary>
+/// Changes to fence membership and structure. None of them touches a file: removing an item from a fence or deleting a
+/// fence only makes its items loose desktop icons again.
+/// </summary>
+public static class LayoutEditor
+{
+    /// <summary>Items that have not been seen on the desktop for this long are forgotten.</summary>
+    public static readonly TimeSpan ForgetAfter = TimeSpan.FromDays(30);
+
+    public static (Fence Fence, FenceTab Tab)? FindItem(DesktopLayout layout, string itemId)
+    {
+        foreach (Fence fence in layout.Fences)
+        {
+            foreach (FenceTab tab in fence.Tabs)
+            {
+                if (tab.Kind == TabKind.Items && tab.Items.Contains(itemId, StringComparer.OrdinalIgnoreCase)) return (fence, tab);
+            }
+        }
+        return null;
+    }
+
+    public static Fence? FindFence(DesktopLayout layout, Guid fenceId) => layout.Fences.FirstOrDefault(fence => fence.Id == fenceId);
+
+    /// <summary>
+    /// Moves items into a tab before the item that is at <paramref name="insertIndex"/> now (counted before the move), or
+    /// to the end. Items keep their order among themselves and leave every other tab and every loose placement.
+    /// </summary>
+    public static void MoveItemsToTab(DesktopLayout layout, IReadOnlyList<string> itemIds, Guid fenceId, Guid tabId, int insertIndex)
+    {
+        FenceTab tab = FindFence(layout, fenceId)?.Tabs.FirstOrDefault(candidate => candidate.Id == tabId)
+            ?? throw new ArgumentException("The target tab does not exist.", nameof(tabId));
+        if (tab.Kind != TabKind.Items) throw new ArgumentException("Only items tabs hold desktop items.", nameof(tabId));
+
+        var moving = new HashSet<string>(itemIds, StringComparer.OrdinalIgnoreCase);
+        insertIndex = Math.Clamp(insertIndex, 0, tab.Items.Count);
+        // The item the drop marker stood before, which stays put, decides the position after the moving items are removed.
+        string? anchor = tab.Items.Skip(insertIndex).FirstOrDefault(id => !moving.Contains(id));
+
+        foreach (Fence fence in layout.Fences)
+        {
+            foreach (FenceTab other in fence.Tabs) other.Items.RemoveAll(moving.Contains);
+        }
+        foreach (Arrangement arrangement in layout.Arrangements.Values)
+        {
+            foreach (string id in moving) arrangement.Icons.Remove(id);
+        }
+
+        int at = anchor is null ? tab.Items.Count : tab.Items.FindIndex(id => string.Equals(id, anchor, StringComparison.OrdinalIgnoreCase));
+        tab.Items.InsertRange(at, itemIds.Distinct(StringComparer.OrdinalIgnoreCase));
+        if (tab.Order != ItemOrder.Manual) tab.Order = ItemOrder.Manual;
+    }
+
+    /// <summary>Takes items out of their fences and places them as loose icons in the given arrangement.</summary>
+    public static void MakeLoose(DesktopLayout layout, Arrangement arrangement, IReadOnlyDictionary<string, IconPlacement> placements)
+    {
+        foreach (Fence fence in layout.Fences)
+        {
+            foreach (FenceTab tab in fence.Tabs) tab.Items.RemoveAll(placements.ContainsKey);
+        }
+        foreach (var (id, placement) in placements) arrangement.Icons[id] = placement;
+    }
+
+    /// <summary>Keeps an item's fence, position and history when its file is renamed.</summary>
+    public static void RenameItem(DesktopLayout layout, string oldId, string newId)
+    {
+        if (string.Equals(oldId, newId, StringComparison.Ordinal)) return;
+        foreach (Fence fence in layout.Fences)
+        {
+            foreach (FenceTab tab in fence.Tabs)
+            {
+                int index = tab.Items.FindIndex(id => string.Equals(id, oldId, StringComparison.OrdinalIgnoreCase));
+                if (index >= 0) tab.Items[index] = newId;
+            }
+        }
+        foreach (Arrangement arrangement in layout.Arrangements.Values)
+        {
+            if (arrangement.Icons.Remove(oldId, out IconPlacement? placement)) arrangement.Icons[newId] = placement;
+        }
+        if (layout.KnownItems.Remove(oldId, out DateTime seen)) layout.KnownItems[newId] = seen;
+    }
+
+    public static Fence AddFence(DesktopLayout layout, string title, Arrangement arrangement, FencePlacement placement)
+    {
+        var fence = new Fence { Tabs = [new FenceTab { Title = title }] };
+        layout.Fences.Add(fence);
+        arrangement.Fences[fence.Id] = placement;
+        return fence;
+    }
+
+    /// <summary>Deletes a fence. Its items become loose again and rules that pointed at it stop matching anything.</summary>
+    public static IReadOnlyList<string> RemoveFence(DesktopLayout layout, Guid fenceId)
+    {
+        Fence? fence = FindFence(layout, fenceId);
+        if (fence is null) return [];
+        layout.Fences.Remove(fence);
+        foreach (Arrangement arrangement in layout.Arrangements.Values) arrangement.Fences.Remove(fenceId);
+        foreach (SortRule rule in layout.Rules.Where(rule => rule.TargetFence == fenceId))
+        {
+            rule.TargetFence = Guid.Empty;
+            rule.TargetTab = Guid.Empty;
+        }
+        return fence.Tabs.Where(tab => tab.Kind == TabKind.Items).SelectMany(tab => tab.Items).ToList();
+    }
+
+    /// <summary>Removes one tab. The last tab of a fence removes the whole fence. Returns the items that became loose.</summary>
+    public static IReadOnlyList<string> RemoveTab(DesktopLayout layout, Guid fenceId, Guid tabId)
+    {
+        Fence? fence = FindFence(layout, fenceId);
+        FenceTab? tab = fence?.Tabs.FirstOrDefault(candidate => candidate.Id == tabId);
+        if (fence is null || tab is null) return [];
+        if (fence.Tabs.Count == 1) return RemoveFence(layout, fenceId);
+        int index = fence.Tabs.IndexOf(tab);
+        fence.Tabs.RemoveAt(index);
+        if (fence.ActiveTab >= index) fence.ActiveTab = Math.Max(0, fence.ActiveTab - 1);
+        foreach (SortRule rule in layout.Rules.Where(rule => rule.TargetTab == tabId)) rule.TargetTab = Guid.Empty;
+        return tab.Kind == TabKind.Items ? tab.Items.ToList() : [];
+    }
+
+    /// <summary>Stacks all tabs of one fence into another as extra tabs. Rules follow their tabs.</summary>
+    public static void MergeFences(DesktopLayout layout, Guid sourceId, Guid targetId)
+    {
+        if (sourceId == targetId) throw new ArgumentException("A fence cannot be merged into itself.");
+        Fence source = FindFence(layout, sourceId) ?? throw new ArgumentException("The source fence does not exist.", nameof(sourceId));
+        Fence target = FindFence(layout, targetId) ?? throw new ArgumentException("The target fence does not exist.", nameof(targetId));
+        target.Tabs.AddRange(source.Tabs);
+        target.ActiveTab = target.Tabs.Count - source.Tabs.Count + source.ActiveTab;
+        layout.Fences.Remove(source);
+        foreach (Arrangement arrangement in layout.Arrangements.Values) arrangement.Fences.Remove(sourceId);
+        foreach (SortRule rule in layout.Rules.Where(rule => rule.TargetFence == sourceId)) rule.TargetFence = targetId;
+    }
+
+    /// <summary>Moves one tab out into a fence of its own, placed in every arrangement next to the original.</summary>
+    public static Fence DetachTab(DesktopLayout layout, Guid fenceId, Guid tabId)
+    {
+        Fence fence = FindFence(layout, fenceId) ?? throw new ArgumentException("The fence does not exist.", nameof(fenceId));
+        FenceTab tab = fence.Tabs.FirstOrDefault(candidate => candidate.Id == tabId) ?? throw new ArgumentException("The tab does not exist.", nameof(tabId));
+        if (fence.Tabs.Count < 2) throw new ArgumentException("A fence with one tab cannot give it away.");
+        int index = fence.Tabs.IndexOf(tab);
+        fence.Tabs.RemoveAt(index);
+        if (fence.ActiveTab >= fence.Tabs.Count || fence.ActiveTab > index) fence.ActiveTab = Math.Max(0, fence.ActiveTab - 1);
+        var detached = new Fence
+        {
+            Tabs = [tab],
+            Color = fence.Color,
+            Opacity = fence.Opacity,
+            IconSize = fence.IconSize,
+            ExpandOnHover = fence.ExpandOnHover,
+        };
+        layout.Fences.Add(detached);
+        foreach (Arrangement arrangement in layout.Arrangements.Values)
+        {
+            if (!arrangement.Fences.TryGetValue(fenceId, out FencePlacement? placement)) continue;
+            FencePlacement copy = placement.Clone();
+            copy.X += 24;
+            copy.Y += 24;
+            copy.RolledUp = false;
+            arrangement.Fences[detached.Id] = copy;
+        }
+        foreach (SortRule rule in layout.Rules.Where(rule => rule.TargetTab == tabId)) rule.TargetFence = detached.Id;
+        return detached;
+    }
+
+    /// <summary>
+    /// Records the items present now and returns those that were never seen before. When rules are on, each new item
+    /// that is not in a fence yet and matches a rule goes into that rule's tab.
+    /// </summary>
+    public static IReadOnlyList<DesktopItem> RegisterItems(DesktopLayout layout, IReadOnlyCollection<DesktopItem> items, DateTime now)
+    {
+        var fresh = new List<DesktopItem>();
+        foreach (DesktopItem item in items)
+        {
+            if (!layout.KnownItems.ContainsKey(item.Id)) fresh.Add(item);
+            layout.KnownItems[item.Id] = now;
+        }
+        if (layout.Settings.ApplyRulesToNewItems)
+        {
+            foreach (DesktopItem item in fresh)
+            {
+                if (FindItem(layout, item.Id) is not null) continue;
+                if (layout.Arrangements.Values.Any(arrangement => arrangement.Icons.ContainsKey(item.Id))) continue;
+                if (SortRules.FindTarget(layout, item, now) is { } target) target.Tab.Items.Add(item.Id);
+            }
+        }
+        return fresh;
+    }
+
+    /// <summary>Applies the rules to loose icons only; items the user put into a fence stay where they are. Returns the moved items.</summary>
+    public static IReadOnlyList<string> SortLooseItems(DesktopLayout layout, IEnumerable<DesktopItem> items, DateTime now)
+    {
+        var moved = new List<string>();
+        foreach (DesktopItem item in items)
+        {
+            if (FindItem(layout, item.Id) is not null) continue;
+            if (SortRules.FindTarget(layout, item, now) is not { } target) continue;
+            target.Tab.Items.Add(item.Id);
+            foreach (Arrangement arrangement in layout.Arrangements.Values) arrangement.Icons.Remove(item.Id);
+            moved.Add(item.Id);
+        }
+        return moved;
+    }
+
+    /// <summary>
+    /// Forgets items that have not been on the desktop for <see cref="ForgetAfter"/>. Items gone for a shorter time keep
+    /// their place, so a file that a sync client removes and brings back returns to its fence.
+    /// </summary>
+    public static int ForgetMissingItems(DesktopLayout layout, ISet<string> presentIds, DateTime now)
+    {
+        var forget = layout.KnownItems
+            .Where(pair => !presentIds.Contains(pair.Key) && now - pair.Value > ForgetAfter)
+            .Select(pair => pair.Key)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (forget.Count == 0) return 0;
+        foreach (string id in forget) layout.KnownItems.Remove(id);
+        foreach (Fence fence in layout.Fences)
+        {
+            foreach (FenceTab tab in fence.Tabs) tab.Items.RemoveAll(forget.Contains);
+        }
+        foreach (Arrangement arrangement in layout.Arrangements.Values)
+        {
+            foreach (string id in forget) arrangement.Icons.Remove(id);
+        }
+        return forget.Count;
+    }
+
+    /// <summary>Sorts a tab's items once by the given order. Folders come first, as in Explorer.</summary>
+    public static void SortTab(FenceTab tab, IReadOnlyDictionary<string, DesktopItem> items, ItemOrder order, StringComparer nameComparer)
+    {
+        if (order == ItemOrder.Manual) return;
+        DesktopItem? Find(string id) => items.TryGetValue(id, out DesktopItem? item) ? item : null;
+        IOrderedEnumerable<string> sorted = tab.Items.OrderBy(id => Find(id)?.Kind == ItemKind.Folder ? 0 : 1);
+        sorted = order switch
+        {
+            ItemOrder.Type => sorted.ThenBy(id => Find(id)?.Extension ?? "", StringComparer.OrdinalIgnoreCase).ThenBy(id => Find(id)?.Name ?? id, nameComparer),
+            ItemOrder.Modified => sorted.ThenByDescending(id => Find(id)?.Modified ?? DateTime.MinValue),
+            _ => sorted.ThenBy(id => Find(id)?.Name ?? id, nameComparer),
+        };
+        tab.Items = sorted.ToList();
+    }
+
+    public static LayoutSnapshot SaveSnapshot(DesktopLayout layout, string name, Arrangement current, DateTime now)
+    {
+        var snapshot = new LayoutSnapshot
+        {
+            Name = name,
+            Created = now,
+            Fences = LayoutJson.Clone(layout.Fences),
+            Arrangement = LayoutJson.Clone(current),
+        };
+        layout.Snapshots.Add(snapshot);
+        return snapshot;
+    }
+
+    /// <summary>
+    /// Replaces the fences with the snapshot's and its placement for the given monitor setup. Items the snapshot does
+    /// not hold become loose; rules whose fence is not in the snapshot stop matching.
+    /// </summary>
+    public static void RestoreSnapshot(DesktopLayout layout, LayoutSnapshot snapshot, string setupKey, Arrangement adaptedArrangement)
+    {
+        layout.Fences = LayoutJson.Clone(snapshot.Fences);
+        layout.Arrangements[setupKey] = adaptedArrangement;
+        var fenceIds = layout.Fences.Select(fence => fence.Id).ToHashSet();
+        foreach (Arrangement arrangement in layout.Arrangements.Values)
+        {
+            foreach (Guid stale in arrangement.Fences.Keys.Where(id => !fenceIds.Contains(id)).ToList()) arrangement.Fences.Remove(stale);
+        }
+        var tabIds = layout.Fences.SelectMany(fence => fence.Tabs).Select(tab => tab.Id).ToHashSet();
+        foreach (SortRule rule in layout.Rules)
+        {
+            if (!fenceIds.Contains(rule.TargetFence)) rule.TargetFence = Guid.Empty;
+            if (!tabIds.Contains(rule.TargetTab)) rule.TargetTab = Guid.Empty;
+        }
+        // An item that is now in a fence must not also stay a loose icon.
+        var inFences = layout.Fences.SelectMany(fence => fence.Tabs).SelectMany(tab => tab.Items).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (Arrangement arrangement in layout.Arrangements.Values)
+        {
+            foreach (string id in arrangement.Icons.Keys.Where(inFences.Contains).ToList()) arrangement.Icons.Remove(id);
+        }
+    }
+}

@@ -1,0 +1,175 @@
+using NaxFolders.Core.Layout;
+using NaxFolders.Core.Model;
+using NaxFolders.Core.Storage;
+
+internal static class LayoutTests
+{
+    public static void AddTo(List<(string File, string Name, string Scenario, Action Body)> tests)
+    {
+        tests.Add(("LayoutTests.cs", "reorder_forward_inside_fence_lands_before_marker", "Dragging an icon forward inside a fence puts it right before the icon the marker stood at.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out _);
+            LayoutEditor.MoveItemsToTab(layout, ["1"], a.Id, a.Tabs[0].Id, 3);
+            Check.Equal("2,3,1", a.Tabs[0].Items, "fence A");
+        }));
+        tests.Add(("LayoutTests.cs", "reorder_backward_inside_fence_lands_at_marker", "Dragging an icon backward inside a fence puts it where the marker was.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out _);
+            LayoutEditor.MoveItemsToTab(layout, ["3"], a.Id, a.Tabs[0].Id, 0);
+            Check.Equal("3,1,2", a.Tabs[0].Items, "fence A");
+        }));
+        tests.Add(("LayoutTests.cs", "moving_several_icons_keeps_their_order_and_leaves_source", "Moving several icons into another fence keeps their order and removes them from the source fence only.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out Fence b);
+            LayoutEditor.MoveItemsToTab(layout, ["1", "3"], b.Id, b.Tabs[0].Id, 1);
+            Check.Equal("2", a.Tabs[0].Items, "fence A");
+            Check.Equal("4,1,3,5", b.Tabs[0].Items, "fence B");
+        }));
+        tests.Add(("LayoutTests.cs", "loose_icon_moved_into_fence_loses_its_desktop_position", "A loose icon dragged into a fence no longer keeps a desktop position in any monitor setup.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out _);
+            layout.Arrangements["one"] = new Arrangement { Icons = { ["x"] = new IconPlacement { X = 5, Y = 5 } } };
+            layout.Arrangements["two"] = new Arrangement { Icons = { ["X"] = new IconPlacement { X = 9, Y = 9 } } };
+            LayoutEditor.MoveItemsToTab(layout, ["x"], a.Id, a.Tabs[0].Id, 99);
+            Check.That(layout.Arrangements.Values.All(arrangement => arrangement.Icons.Count == 0), "loose positions must be gone");
+            Check.Equal("1,2,3,x", a.Tabs[0].Items, "fence A");
+        }));
+        tests.Add(("LayoutTests.cs", "moving_into_portal_tab_is_rejected_and_layout_unchanged", "Putting desktop items into a folder portal tab is rejected and nothing changes.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out Fence b);
+            var portal = new FenceTab { Kind = TabKind.Portal, FolderPath = @"C:\Data" };
+            b.Tabs.Add(portal);
+            Check.Throws<ArgumentException>(() => LayoutEditor.MoveItemsToTab(layout, ["1"], b.Id, portal.Id, 0));
+            Check.Equal("1,2,3", a.Tabs[0].Items, "fence A");
+        }));
+        tests.Add(("LayoutTests.cs", "deleting_fence_frees_items_and_disables_its_rules", "Deleting a fence returns its items as loose icons and the rules aimed at it stop matching.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out Fence b);
+            layout.Rules.Add(new SortRule { Extensions = "txt", TargetFence = a.Id, TargetTab = a.Tabs[0].Id });
+            IReadOnlyList<string> freed = LayoutEditor.RemoveFence(layout, a.Id);
+            Check.Equal("1,2,3", freed, "freed items");
+            Check.That(layout.Fences.Single() == b, "only fence B stays");
+            Check.That(SortRules.FindTarget(layout, Check.File("a.txt"), DateTime.Now) is null, "the rule must no longer place items");
+        }));
+        tests.Add(("LayoutTests.cs", "rename_keeps_fence_position_and_desktop_spot", "Renaming a file keeps its place in the fence, its loose position elsewhere and its history.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out _);
+            layout.Arrangements["one"] = new Arrangement { Icons = { ["2"] = new IconPlacement { X = 7 } } };
+            layout.KnownItems["2"] = new DateTime(2026, 1, 1);
+            LayoutEditor.RenameItem(layout, "2", "2b");
+            Check.Equal("1,2b,3", a.Tabs[0].Items, "fence A");
+            Check.That(layout.Arrangements["one"].Icons["2b"].X == 7, "loose position must follow the rename");
+            Check.That(layout.KnownItems.ContainsKey("2b") && !layout.KnownItems.ContainsKey("2"), "history must follow the rename");
+        }));
+        tests.Add(("LayoutTests.cs", "merge_stacks_tabs_and_rules_follow", "Merging a fence into another adds its tabs there, and rules for the merged fence follow their tab.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out Fence b);
+            layout.Arrangements["one"] = new Arrangement { Fences = { [a.Id] = new FencePlacement(), [b.Id] = new FencePlacement() } };
+            var rule = new SortRule { Extensions = "txt", TargetFence = a.Id, TargetTab = a.Tabs[0].Id };
+            layout.Rules.Add(rule);
+            LayoutEditor.MergeFences(layout, a.Id, b.Id);
+            Check.That(layout.Fences.Single() == b && b.Tabs.Count == 2, "B holds both tabs");
+            Check.That(b.ActiveTab == 1, "the merged tab is shown");
+            Check.That(!layout.Arrangements["one"].Fences.ContainsKey(a.Id), "A's placement is gone");
+            Check.That(SortRules.FindTarget(layout, Check.File("x.txt"), DateTime.Now)?.Tab == b.Tabs[1], "the rule targets the moved tab");
+        }));
+        tests.Add(("LayoutTests.cs", "detach_tab_creates_fence_next_to_original", "Detaching a tab makes a new fence beside the original, with the tab's items and rules.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out Fence b);
+            layout.Arrangements["one"] = new Arrangement { Fences = { [b.Id] = new FencePlacement { X = 100, Y = 100 } } };
+            LayoutEditor.MergeFences(layout, a.Id, b.Id);
+            FenceTab moved = b.Tabs[1];
+            Fence detached = LayoutEditor.DetachTab(layout, b.Id, moved.Id);
+            Check.That(detached.Tabs.Single() == moved && b.Tabs.Count == 1, "tab moved out");
+            Check.That(b.ActiveTab == 0, "the original fence shows its remaining tab");
+            Check.That(layout.Arrangements["one"].Fences[detached.Id].X == 124, "placed next to the original");
+        }));
+        tests.Add(("LayoutTests.cs", "new_item_is_sorted_by_rule_once_and_can_be_moved_out", "A new desktop item goes into its rule's fence once, and stays loose after the user moves it out.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out _);
+            layout.Rules.Add(new SortRule { Extensions = "pdf", TargetFence = a.Id, TargetTab = a.Tabs[0].Id });
+            DesktopItem pdf = Check.File("invoice.pdf");
+            LayoutEditor.RegisterItems(layout, [pdf], DateTime.Now);
+            Check.Equal("1,2,3," + pdf.Id, a.Tabs[0].Items, "rule placed the item");
+            var arrangement = new Arrangement();
+            layout.Arrangements["one"] = arrangement;
+            LayoutEditor.MakeLoose(layout, arrangement, new Dictionary<string, IconPlacement> { [pdf.Id] = new() });
+            LayoutEditor.RegisterItems(layout, [pdf], DateTime.Now);
+            Check.Equal("1,2,3", a.Tabs[0].Items, "a known item is not sorted again");
+        }));
+        tests.Add(("LayoutTests.cs", "sort_now_moves_only_loose_icons", "Sorting the desktop by rules moves loose icons and leaves icons the user put into fences alone.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out Fence b);
+            layout.Rules.Add(new SortRule { NamePattern = "*", TargetFence = b.Id, TargetTab = b.Tabs[0].Id });
+            DesktopItem loose = Check.File("loose.txt");
+            var arrangement = new Arrangement { Icons = { [loose.Id] = new IconPlacement() } };
+            layout.Arrangements["one"] = arrangement;
+            DesktopItem inA = new("1", "1", ItemKind.File, DateTime.Now);
+            IReadOnlyList<string> moved = LayoutEditor.SortLooseItems(layout, [loose, inA], DateTime.Now);
+            Check.Equal(loose.Id, moved, "moved items");
+            Check.Equal("1,2,3", a.Tabs[0].Items, "fence A untouched");
+            Check.That(arrangement.Icons.Count == 0, "the loose position is gone");
+        }));
+        tests.Add(("LayoutTests.cs", "item_missing_for_a_day_keeps_its_fence_place", "An item that vanished for a day (for example during a sync) is not forgotten and returns to its fence.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out _);
+            var now = new DateTime(2026, 10, 27);
+            layout.KnownItems["2"] = now.AddDays(-1);
+            layout.KnownItems["3"] = now.AddDays(-31);
+            int forgotten = LayoutEditor.ForgetMissingItems(layout, new HashSet<string> { "1" }, now);
+            Check.That(forgotten == 1, $"one item is forgotten, not {forgotten}");
+            Check.Equal("1,2", a.Tabs[0].Items, "fence A");
+        }));
+        tests.Add(("LayoutTests.cs", "undo_and_redo_restore_exact_states", "Undo returns the layout before the last change, and redo brings the change back.", () =>
+        {
+            var history = new UndoHistory(capacity: 2);
+            history.Record("s1");
+            history.Record("s2");
+            history.Record("s3");
+            Check.That(history.Undo("s4") == "s3", "first undo");
+            Check.That(history.Undo("s3") == "s2", "second undo");
+            Check.That(history.Undo("s2") is null, "capacity of two drops the oldest state");
+            Check.That(history.Redo("s2") == "s3", "redo");
+            history.Record("s3");
+            Check.That(!history.CanRedo, "a new change clears redo");
+        }));
+        tests.Add(("LayoutTests.cs", "snapshot_restore_brings_back_fences_and_drops_double_placement", "Restoring a snapshot brings back its fences, and items in those fences lose their loose desktop positions.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out Fence b);
+            var current = new Arrangement { Fences = { [a.Id] = new FencePlacement { X = 10 }, [b.Id] = new FencePlacement { X = 400 } } };
+            layout.Arrangements["one"] = current;
+            LayoutSnapshot snapshot = LayoutEditor.SaveSnapshot(layout, "Work", current, DateTime.Now);
+            LayoutEditor.RemoveFence(layout, a.Id);
+            current.Icons["2"] = new IconPlacement();
+            LayoutEditor.RestoreSnapshot(layout, snapshot, "one", LayoutJson.Clone(snapshot.Arrangement));
+            Check.That(layout.Fences.Count == 2, "both fences are back");
+            Check.Equal("1,2,3", layout.Fences.Single(fence => fence.Id == a.Id).Tabs[0].Items, "fence A");
+            Check.That(!layout.Arrangements["one"].Icons.ContainsKey("2"), "item 2 is in a fence again, not loose");
+            Check.That(layout.Arrangements["one"].Fences[a.Id].X == 10, "placement restored");
+        }));
+        tests.Add(("LayoutTests.cs", "starter_fences_only_for_categories_present", "Organizing the desktop creates fences only for kinds of items that are on it and moves those items in.", () =>
+        {
+            var layout = new DesktopLayout();
+            DesktopItem[] items = [Check.File("Game.lnk"), Check.File("photo.JPG"), Check.Folder("Projects")];
+            IReadOnlyList<Fence> created = StarterFences.Create(layout, items, category => category.ToString(), DateTime.Now);
+            Check.Equal("Programs,Folders,Pictures", created.Select(fence => fence.Title), "created fences");
+            Check.Equal(items[1].Id, created[2].Tabs[0].Items, "Pictures fence");
+            IReadOnlyList<Fence> again = StarterFences.Create(layout, items, category => category.ToString(), DateTime.Now);
+            Check.That(again.Count == 0, "running it again does not duplicate fences");
+        }));
+        tests.Add(("LayoutTests.cs", "sort_tab_by_name_puts_folders_first", "Sorting a fence by name lists folders first and then the files alphabetically.", () =>
+        {
+            DesktopItem[] items = [Check.File("b.txt"), Check.Folder("Zeta"), Check.File("A.txt")];
+            var tab = new FenceTab { Items = items.Select(item => item.Id).ToList() };
+            LayoutEditor.SortTab(tab, items.ToDictionary(item => item.Id), ItemOrder.Name, StringComparer.CurrentCultureIgnoreCase);
+            Check.Equal($"{items[1].Id},{items[2].Id},{items[0].Id}", tab.Items, "sorted");
+        }));
+    }
+
+    private static DesktopLayout TwoFences(out Fence a, out Fence b)
+    {
+        a = new Fence { Tabs = [new FenceTab { Title = "A", Items = ["1", "2", "3"] }] };
+        b = new Fence { Tabs = [new FenceTab { Title = "B", Items = ["4", "5"] }] };
+        return new DesktopLayout { Fences = [a, b] };
+    }
+}

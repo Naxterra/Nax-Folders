@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
+    <UseWPF>true</UseWPF>
+    <RootNamespace>NaxFolders</RootNamespace>
+    <AssemblyName>Nax-Folders</AssemblyName>
+    <Product>Nax-Folders</Product>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\AppIcon.ico</ApplicationIcon>
+    <StartupObject>NaxFolders.Program</StartupObject>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- One machine-wide .NET: run on the newest installed runtime when the one it was built for is gone. -->
+    <RollForward>LatestMajor</RollForward>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <!-- Classic COM interop is used on purpose for the shell interfaces. -->
+    <NoWarn>$(NoWarn);SYSLIB1096;CA1416</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Using Include="System.IO" />
+    <ProjectReference Include="..\NaxFolders.Core\NaxFolders.Core.csproj" />
+  </ItemGroup>
+</Project>

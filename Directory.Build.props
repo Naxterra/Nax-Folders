@@ -1,0 +1,11 @@
+<Project>
+  <PropertyGroup>
+    <Authors>Naxterra</Authors>
+    <Company>Naxterra</Company>
+    <Copyright>Copyright © 2026 Naxterra.</Copyright>
+    <RepositoryUrl>https://github.com/Naxterra/Nax-Folders</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <Deterministic>true</Deterministic>
+    <Version>0.1.0</Version>
+  </PropertyGroup>
+</Project>

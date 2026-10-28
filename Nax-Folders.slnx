@@ -1,0 +1,12 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+  </Configurations>
+  <Folder Name="/src/">
+    <Project Path="src/NaxFolders.Core/NaxFolders.Core.csproj" />
+    <Project Path="src/NaxFolders/NaxFolders.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/NaxFolders.Core.Tests/NaxFolders.Core.Tests.csproj" />
+  </Folder>
+</Solution>

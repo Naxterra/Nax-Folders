@@ -1,0 +1,14 @@
+# Build output
+bin/
+obj/
+artifacts/
+publish/
+dist/
+
+# User/local
+*.user
+.vs/
+.idea/
+.vscode/
+*.log
+

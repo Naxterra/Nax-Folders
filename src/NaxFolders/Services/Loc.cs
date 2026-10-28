@@ -31,6 +31,11 @@ internal static class Loc
     public static string Settings => T("Settings...", "Einstellungen …");
     public static string Exit => T("Exit Nax-Folders", "Nax-Folders beenden");
 
+    // After drawing a selection rectangle.
+    public static string CreateFenceWithIcons(int count) => T($"Create fence here with {count} {(count == 1 ? "icon" : "icons")}", $"Bereich hier mit {count} {(count == 1 ? "Symbol" : "Symbolen")} erstellen");
+    public static string CreateEmptyFenceHere => T("Create empty fence here", "Leeren Bereich hier erstellen");
+    public static string CreateFenceHere => T("Create fence here", "Bereich hier erstellen");
+
     // Fence menu.
     public static string Rename => T("Rename", "Umbenennen");
     public static string AddTab => T("Add tab", "Registerkarte hinzufügen");

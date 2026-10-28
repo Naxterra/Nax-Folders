@@ -5,6 +5,7 @@ A desktop organizer for Windows 10 and 11 in the spirit of Stardock Fences. Nax-
 ## Features
 
 - **Fences** hold desktop icons in a box with a title bar. They can be moved, resized, colored, made more or less transparent, given their own icon size and rolled up to the title bar with a double-click. A rolled-up fence opens while the mouse is over it.
+- **Draw a fence.** Drawing a selection rectangle on the empty desktop offers to create a fence right there, either with the selected loose icons in their desktop order or empty.
 - **Tabs.** A fence can hold several tabs, so related groups share one box. Fences can be stacked into each other as tabs, and a tab can be detached into a fence of its own.
 - **Folder portals.** A tab or fence can show any folder live, such as Downloads or a project folder. Double-clicking a subfolder opens it inside the portal, with a back arrow; Ctrl+double-click opens it in Explorer. Dropping files onto a portal moves or copies them into that folder, exactly like Explorer.
 - **Sorting rules.** New desktop items go into the right fence by file type, name pattern, kind (files, folders, shortcuts) or age. Rules apply only to new items and to loose icons when asked, so an icon the user placed by hand is never moved again.

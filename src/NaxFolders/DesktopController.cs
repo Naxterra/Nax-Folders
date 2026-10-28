@@ -907,6 +907,37 @@ internal sealed class DesktopController
         e.Handled = true;
     }
 
+    /// <summary>
+    /// After a selection rectangle on the empty desktop, offers to turn it into a fence that takes the selected loose
+    /// icons. Small rectangles that only select a few icons offer nothing, so normal selecting stays undisturbed.
+    /// </summary>
+    public void OnSelectionRectangle(DesktopSurface surface, RectD rect, Point screen)
+    {
+        if (rect.Width < MonitorSetup.MinFenceWidth || rect.Height < MonitorSetup.MinFenceHeight) return;
+        var inFences = InFences();
+        // In reading order of their desktop positions, so the fence shows them as they stood.
+        List<string> loose = SelectedIds()
+            .Where(id => _desktop.ContainsKey(id) && !inFences.Contains(id))
+            .OrderBy(id => Current.Icons.TryGetValue(id, out IconPlacement? p) ? Math.Round(p.Y / Cell.Height) : double.MaxValue)
+            .ThenBy(id => Current.Icons.TryGetValue(id, out IconPlacement? p) ? p.X : double.MaxValue)
+            .ToList();
+        MonitorInfo monitor = surface.Monitor;
+        using var menu = new NativeMenu();
+        if (loose.Count > 0) menu.Add(Loc.CreateFenceWithIcons(loose.Count), () => CreateFenceFromRectangle(monitor, rect, loose));
+        menu.Add(loose.Count > 0 ? Loc.CreateEmptyFenceHere : Loc.CreateFenceHere, () => CreateFenceFromRectangle(monitor, rect, []));
+        menu.ShowAndRun(surface.Handle, (int)screen.X, (int)screen.Y);
+    }
+
+    private void CreateFenceFromRectangle(MonitorInfo monitor, RectD rect, List<string> ids)
+    {
+        Change(() =>
+        {
+            var placement = new FencePlacement { Monitor = monitor.Key, X = rect.X, Y = rect.Y, Width = rect.Width, Height = rect.Height };
+            Fence fence = LayoutEditor.CreateFenceAround(_layout, Loc.DefaultFenceTitle, Current, MonitorSetup.ClampFence(placement, monitor), ids);
+            _editTitleAfterRender = fence.Id;
+        });
+    }
+
     public void OnDesktopDoubleClick()
     {
         if (_layout.Settings.QuickHideOnDoubleClick || _quickHidden) ToggleQuickHide();

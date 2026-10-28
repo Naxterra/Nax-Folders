@@ -92,6 +92,18 @@ public static class LayoutEditor
         return fence;
     }
 
+    /// <summary>
+    /// Creates a fence where the user drew a selection rectangle and moves the selected loose icons into it, in the
+    /// given order. Icons that already sit in another fence stay there.
+    /// </summary>
+    public static Fence CreateFenceAround(DesktopLayout layout, string title, Arrangement arrangement, FencePlacement placement, IReadOnlyList<string> selectedIds)
+    {
+        var loose = selectedIds.Where(id => FindItem(layout, id) is null).ToList();
+        Fence fence = AddFence(layout, title, arrangement, placement);
+        if (loose.Count > 0) MoveItemsToTab(layout, loose, fence.Id, fence.Tabs[0].Id, 0);
+        return fence;
+    }
+
     /// <summary>Deletes a fence. Its items become loose again and rules that pointed at it stop matching anything.</summary>
     public static IReadOnlyList<string> RemoveFence(DesktopLayout layout, Guid fenceId)
     {

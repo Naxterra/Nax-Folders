@@ -61,6 +61,17 @@ internal static class LayoutTests
             Check.That(layout.Arrangements["one"].Icons["2b"].X == 7, "loose position must follow the rename");
             Check.That(layout.KnownItems.ContainsKey("2b") && !layout.KnownItems.ContainsKey("2"), "history must follow the rename");
         }));
+        tests.Add(("LayoutTests.cs", "fence_drawn_around_icons_takes_only_loose_ones", "A fence drawn around a selection takes the selected loose icons in order, and icons already in another fence stay there.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out _);
+            var arrangement = new Arrangement { Icons = { ["x"] = new IconPlacement(), ["y"] = new IconPlacement(), ["z"] = new IconPlacement() } };
+            layout.Arrangements["one"] = arrangement;
+            Fence drawn = LayoutEditor.CreateFenceAround(layout, "Drawn", arrangement, new FencePlacement { X = 10, Y = 20 }, ["y", "1", "x"]);
+            Check.Equal("y,x", drawn.Tabs[0].Items, "new fence");
+            Check.Equal("1,2,3", a.Tabs[0].Items, "fence A keeps its icon");
+            Check.That(!arrangement.Icons.ContainsKey("x") && !arrangement.Icons.ContainsKey("y") && arrangement.Icons.ContainsKey("z"), "only the moved icons lose their loose position");
+            Check.That(arrangement.Fences[drawn.Id].X == 10 && arrangement.Fences[drawn.Id].Y == 20, "placed where it was drawn");
+        }));
         tests.Add(("LayoutTests.cs", "merge_stacks_tabs_and_rules_follow", "Merging a fence into another adds its tabs there, and rules for the merged fence follow their tab.", () =>
         {
             DesktopLayout layout = TwoFences(out Fence a, out Fence b);

@@ -259,10 +259,16 @@ internal sealed class DesktopSurface : Window
     {
         if (_bandStart is null) return;
         bool dragged = _band.Visibility == Visibility.Visible;
+        var rect = new Rect(Canvas.GetLeft(_band), Canvas.GetTop(_band), _band.Width, _band.Height);
         _bandStart = null;
         _band.Visibility = Visibility.Collapsed;
         Root.ReleaseMouseCapture();
         if (!dragged && !Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) _controller.SelectTiles([], add: false);
+        if (dragged)
+        {
+            Point origin = Origin;
+            _controller.OnSelectionRectangle(this, new RectD(rect.X + origin.X, rect.Y + origin.Y, rect.Width, rect.Height), ScreenPointOf(e));
+        }
     }
 
     private static Brush CreateClickable()

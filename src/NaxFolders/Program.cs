@@ -48,7 +48,7 @@ public static class Program
             if (recoveryDiagnostic >= 0)
                 return recoveryDiagnostic + 1 < args.Length ? Diagnostics.DesktopDragSelfTest.RestoreAfterExit(Path.GetFullPath(args[recoveryDiagnostic + 1])) : 2;
             if (dragDiagnostic >= 0)
-                return dragDiagnostic + 1 < args.Length ? Diagnostics.DesktopDragSelfTest.Run(Path.GetFullPath(args[dragDiagnostic + 1]), args.Contains("--visual-drag-check"), args.Contains("--scroll-check"), args.Contains("--exit-while-scrolled")) : 2;
+                return dragDiagnostic + 1 < args.Length ? Diagnostics.DesktopDragSelfTest.Run(Path.GetFullPath(args[dragDiagnostic + 1]), args.Contains("--visual-drag-check"), args.Contains("--scroll-check"), args.Contains("--exit-while-scrolled"), args.Contains("--corner-check-only")) : 2;
             int diagnostic = Array.IndexOf(args, "--self-test-redraw");
             if (diagnostic >= 0)
                 return diagnostic + 1 < args.Length ? Diagnostics.RedrawSelfTest.Run(Path.GetFullPath(args[diagnostic + 1]), args.Contains("--self-test-hover"), args.Contains("--self-test-oled")) : 2;

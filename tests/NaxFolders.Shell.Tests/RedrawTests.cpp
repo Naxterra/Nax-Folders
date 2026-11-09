@@ -723,9 +723,10 @@ namespace
             g_paintBatchDepth = 0;
             Stage(surface.Image.Dc, CDDS_PREPAINT);
             Require(IsWindowVisible(g_ghost), "paint preparation exposed an incomplete target");
+            g_framePosted = true; // A follow-up invalidation must not invalidate this completed handoff.
             Stage(surface.Image.Dc, CDDS_POSTPAINT);
             Require(!g_previewRetiring && !IsWindowVisible(g_ghost) && g_previewRetired == 1 && g_previewRetireTimeouts == 0,
-                "the completed frame did not take over the preview exactly once");
+                "a queued follow-up invalidation prevented the completed frame taking over exactly once");
             Frame(surface); Require(g_previewRetired == 1, "later paints repeated the visibility handoff");
         }
         Reset();
@@ -733,6 +734,29 @@ namespace
         ListProc(g_list, WM_TIMER, PreviewRetireTimer, 0, SubclassId, 0);
         Require(!g_previewRetiring && !IsWindowVisible(g_ghost) && g_previewRetireTimeouts == 1,
             "a failed replacement paint left a stale top-level preview behind");
+    }
+    void TransitionMarksOneCompleteRange()
+    {
+        Reset(); ExtraItems extra(30);
+        redrawRequests = 0;
+        SetWindowSubclass(g_list, CountRedraws, 0x4241, 0);
+        PaintTransitionFrame();
+        Require(redrawRequests == 1, "a transition failed to dirty its items once or requested a redraw per icon");
+        g_paintBatchDepth = 1; PaintTransitionFrame(); g_paintBatchDepth = 0;
+        Require(redrawRequests == 1, "an unfinished positioning batch painted its partial target");
+        RemoveWindowSubclass(g_list, CountRedraws, 0x4241);
+    }
+    void StationaryTitleClickDoesNotPaint()
+    {
+        Reset(); Surface surface; surface.Mark(ItemRect(0)); Frame(surface);
+        ValidateRect(g_list, nullptr);
+        BeginDrag(DragMode::Move, 0, 0, {100, 40}, false);
+        Require(g_iconUploads == 0, "pressing the title replaced an already current icon target");
+        EndDrag(true);
+        Require(!g_needsWakePaint, "a stationary title click requested icon restoration");
+        Require(!g_framePosted, "a stationary title click queued a replacement frame");
+        Require(!g_previewRetiring && g_iconUploads == 0, "a stationary title click replaced the icon target");
+        Require(!GetUpdateRect(g_list, nullptr, FALSE), "a stationary title click invalidated the desktop");
     }
     void PreviewMotionDoesNotRepaintDesktop()
     {
@@ -862,6 +886,8 @@ int main()
     run("layered_preview_motion_does_not_invalidate_desktop", "120 position-only moves reach exact pixels without desktop invalidation or bitmap uploads.", PreviewMotionDoesNotRepaintDesktop);
     run("unchanged_publications_do_not_change_presentation", "Sequence/controller metadata and unused entries preserve presentation; geometry, opacity and ownership changes are detected.", PublicationIdentityDoesNotChangePresentation);
     run("background_pixel_updates_do_not_reposition_windows", "Twenty background images upload without repeated show, reorder or position changes of desktop children.", BackdropPixelsDoNotRepositionWindows);
+    run("transition_dirties_one_complete_item_range", "The source-hide/drop requests one complete item range, and never paints an unfinished positioning batch.", TransitionMarksOneCompleteRange);
+    run("stationary_title_click_does_not_repaint_desktop", "A press/release without movement preserves the target and does not start a repaint or preview handoff.", StationaryTitleClickDoesNotPaint);
     KillTimer(g_list, HoverTimer);
     RemoveWindowSubclass(g_list, ListProc, SubclassId);
     RemoveWindowSubclass(g_defView, DefViewProc, SubclassId); DestroyWindow(g_defView); g_icons.Reset(); ImageList_Destroy(images);

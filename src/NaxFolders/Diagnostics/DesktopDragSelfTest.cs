@@ -33,10 +33,11 @@ internal static class DesktopDragSelfTest
             Replays = Values[12].X, TotalReplayMs = Values[12].Y / 1000.0, MaxReplayMs = Values[13].X / 1000.0, FastReplays = Values[13].Y,
             NestedPaints = Values[14].X, MaxDrawDepth = Values[14].Y,
             ObservedFrames = Values[15].X, IconUploads = Values[15].Y, BackgroundUpdates = Values[16].X, BackgroundError = Values[16].Y,
-            PreviewRetiredAfterPaint = Values[17].X, PreviewRetireTimeouts = Values[17].Y };
+            PreviewRetiredAfterPaint = Values[17].X, PreviewRetireTimeouts = Values[17].Y,
+            PreviewRetireBlockedFlags = Values[18].X, PreviewRetireAttempts = Values[18].Y };
     }
 
-    public static int Run(string folder, bool visual, bool scroll = false, bool exitWhileScrolled = false)
+    public static int Run(string folder, bool visual, bool scroll = false, bool exitWhileScrolled = false, bool cornersOnly = false)
     {
         if (Directory.Exists(folder)) return 2;
         Directory.CreateDirectory(folder);
@@ -70,7 +71,7 @@ internal static class DesktopDragSelfTest
             }
             controller.DiagnosticEvent += (e, points) =>
             {
-                if (e.Kind == ShellEventKind.DragProfile && points.Count >= 18) pending?.TrySetResult(new Profile(e, points));
+                if (e.Kind == ShellEventKind.DragProfile && points.Count >= 19) pending?.TrySetResult(new Profile(e, points));
             };
             void Send(int operation, int index = 0, int x = 0, int y = 0)
             {
@@ -155,11 +156,11 @@ internal static class DesktopDragSelfTest
                 int tailBackgrounds = profile.Values[16].X - settled.Values[16].X;
                 if (tailUploads != 0 || tailBackgrounds != 0 || profile.Values[16].Y != 0)
                     throw new InvalidOperationException($"{name}: post-drop tail still wrote icons/backgrounds ({tailUploads}/{tailBackgrounds}), backdrop error={profile.Values[16].Y}.");
-                if (profile.Values.Count > 18)
+                if (profile.Values.Count > 19)
                 {
                     using var explorer = Process.GetProcessesByName("explorer").Single();
                     var modules = explorer.Modules.Cast<ProcessModule>().ToArray();
-                    File.WriteAllLines(Path.Combine(folder, "paint-stack.txt"), profile.Values.Skip(18).Select(p =>
+                    File.WriteAllLines(Path.Combine(folder, "paint-stack.txt"), profile.Values.Skip(19).Select(p =>
                     {
                         long address = unchecked((long)(((ulong)(uint)p.Y << 32) | (uint)p.X));
                         ProcessModule? module = modules.FirstOrDefault(m => address >= m.BaseAddress.ToInt64() && address - m.BaseAddress.ToInt64() < m.ModuleMemorySize);
@@ -259,7 +260,7 @@ internal static class DesktopDragSelfTest
                     for (int wait = 0; wait < 480 && !File.Exists(Path.Combine(folder, "live-start.txt")); wait++) { CheckCancellation(); await Task.Delay(250); }
                     if (!File.Exists(Path.Combine(folder, "live-start.txt"))) throw new InvalidOperationException("The live compositor observer was not started.");
                 }
-                for (int index = 0; index < initial.Count; index++)
+                for (int index = 0; index < initial.Count && !cornersOnly; index++)
                 {
                     SharedFence fence = initial.Fences[index];
                     if (fence.RolledUp != 0) continue;

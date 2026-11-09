@@ -95,6 +95,7 @@ namespace
     bool g_previewActive;
     bool g_previewRetiring;
     int g_previewRetired, g_previewRetireTimeouts;
+    int g_previewRetireBlocked, g_previewRetireAttempts;
     bool g_itemLayoutReusable;
     bool g_stateDeferred;
     PreviewPacer g_previewPacer;
@@ -149,7 +150,7 @@ namespace
     void FinishPaintBatch();
     void EndPaintBatch();
     bool UpdateDesktopBackdrop();
-    void CompletePreviewTransition();
+    void CompletePreviewTransition(bool completedFrame = false);
     LONGLONG Ticks() { LARGE_INTEGER value; QueryPerformanceCounter(&value); return value.QuadPart; }
     LONGLONG Frequency() { static LONGLONG value = [] { LARGE_INTEGER frequency; QueryPerformanceFrequency(&frequency); return frequency.QuadPart; }(); return value; }
     int Microseconds(LONGLONG duration)
@@ -478,6 +479,19 @@ namespace
         if (count > 0) SendMessageW(g_list, LVM_REDRAWITEMS, 0, count - 1);
     }
 
+    void PaintTransitionFrame()
+    {
+        if (g_paintBatchDepth) return;
+        KillTimer(g_list, FlushFrameTimer); g_framePosted = false;
+        g_forceFrame = true;
+        // InvalidateRect alone can validate an owner-data list without drawing any item. Mark the entire range
+        // dirty once so a source-hide/drop always gets a completed custom-draw frame, even under the preview.
+        int count = static_cast<int>(SendMessageW(g_list, LVM_GETITEMCOUNT, 0, 0));
+        if (count > 0) SendMessageW(g_list, LVM_REDRAWITEMS, 0, count - 1);
+        InvalidateRect(g_list, nullptr, FALSE);
+        UpdateWindow(g_list);
+    }
+
     void SetHoverFence(int next)
     {
         if (next == g_hoverFence) return;
@@ -803,7 +817,7 @@ namespace
                     g_lastFrame = Ticks(); g_forceFrame = false;
                     g_composedPaintSerial = g_currentPaintSerial;
                     if (g_framePending) { KillTimer(g_list, FrameTimer); g_framePending = false; }
-                    CompletePreviewTransition();
+                    CompletePreviewTransition(true);
                     return result;
                 }
                 if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && g_replaying)
@@ -846,7 +860,7 @@ namespace
                     g_lastFrame = Ticks(); g_forceFrame = false;
                     g_composedPaintSerial = g_currentPaintSerial;
                     if (g_framePending) { KillTimer(g_list, FrameTimer); g_framePending = false; }
-                    CompletePreviewTransition();
+                    CompletePreviewTransition(true);
                     return result;
                 }
                 if (draw->nmcd.dwDrawStage == CDDS_POSTPAINT) g_drawDepth = 0;
@@ -884,11 +898,17 @@ namespace
         if (g_ghost) ShowWindow(g_ghost, SW_HIDE);
     }
 
-    void CompletePreviewTransition()
+    void CompletePreviewTransition(bool completedFrame)
     {
         // The preview covers the drop until the final native icon plane and backdrop are both ready.
         // Hiding it from EndDrag exposed the old/empty target for one or two compositor frames.
-        if (!g_previewRetiring || g_needsWakePaint || g_framePosted || g_paintBatchDepth || g_drawDepth) return;
+        if (!g_previewRetiring) return;
+        g_previewRetireAttempts++;
+        g_previewRetireBlocked = (g_needsWakePaint ? 1 : 0) | (g_framePosted ? 2 : 0) |
+            (g_paintBatchDepth ? 4 : 0) | (g_drawDepth ? 8 : 0);
+        // A new invalidation may be queued while Explorer draws. It does not undo the frame just presented.
+        // Only a call outside paint completion must wait for that queued frame.
+        if (g_previewRetireBlocked & (completedFrame ? ~2 : ~0)) return;
         HideGhost();
         g_previewRetiring = false;
         g_previewRetired++;
@@ -1293,7 +1313,17 @@ namespace
         g_drag = DragMode::None;
         KillTimer(g_list, PreviewTimer);
         g_previewTimerPending = false;
+        bool replacedSource = g_previewActive;
         g_previewActive = false;
+        if (!replacedSource && EqualRect(&g_dragRect, &g_dragOriginal))
+        {
+            // Press/release or an edge-snapped no-op never replaced any desktop pixels.
+            if (GetCapture() == g_list) ReleaseCapture();
+            g_dragIcons.reset(); g_dragFence = -1;
+            if (g_stateDeferred) PostMessageW(g_list, g_stateMessage, 0, 0);
+            g_stateDeferred = false;
+            return;
+        }
         g_itemLayoutReusable = false;
         g_needsWakePaint = true;
         if (GetCapture() == g_list) ReleaseCapture();
@@ -1314,8 +1344,7 @@ namespace
             ForgetArea(g_dragOriginal);
             if (g_previewRetiring)
             {
-                KillTimer(g_list, FlushFrameTimer); g_framePosted = false;
-                UpdateWindow(g_list);
+                PaintTransitionFrame();
             }
             if (g_stateDeferred) PostMessageW(g_list, g_stateMessage, 0, 0);
             g_stateDeferred = false;
@@ -1339,8 +1368,7 @@ namespace
         {
             // A covering layered preview can delay the ordinary paint dispatch. Finish the replacement now,
             // while the retained preview still covers it, rather than depending on a later uncovered WM_PAINT.
-            KillTimer(g_list, FlushFrameTimer); g_framePosted = false;
-            UpdateWindow(g_list);
+            PaintTransitionFrame();
         }
         g_dragFence = -1;
         LONGLONG notification = Ticks();
@@ -1415,7 +1443,7 @@ namespace
                 g_needsWakePaint = true;
                 g_forceFrame = true;
                 ForgetArea(g_dragOriginal);
-                UpdateWindow(g_list);
+                PaintTransitionFrame();
             }
         }
         else if (!g_previewTimerPending)
@@ -1445,6 +1473,7 @@ namespace
             KillTimer(g_list, PreviewRetireTimer);
         }
         g_previewRetired = 0; g_previewRetireTimeouts = 0;
+        g_previewRetireBlocked = 0; g_previewRetireAttempts = 0;
         g_drag = mode;
         g_dragFence = fence;
         g_dragEdges = edges;
@@ -1622,7 +1651,7 @@ namespace
                     {g_profile.Replay.Count, g_profile.Replay.TotalUs}, {g_profile.Replay.MaxUs, g_profile.DirectReplays},
                     {g_profile.NestedPaints, g_profile.MaxDrawDepth}, {g_observedFrames, g_iconUploads},
                     {g_backdrop.Updates - g_backgroundAtDragStart, g_backdrop.Error},
-                    {g_previewRetired, g_previewRetireTimeouts}};
+                    {g_previewRetired, g_previewRetireTimeouts}, {g_previewRetireBlocked, g_previewRetireAttempts}};
                 for (USHORT i = 0; i < g_paintStackCount; i++)
                 {
                     ULONG_PTR address = reinterpret_cast<ULONG_PTR>(g_paintStack[i]);

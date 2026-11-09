@@ -435,13 +435,12 @@ internal sealed class DesktopController
 
     private void StartWatchers()
     {
-        // Events are handled on this thread, so the ones that arrive while the folders are listed apply after the listing.
         foreach (string folder in DesktopFolders())
         {
             try
             {
                 var watcher = new FileSystemWatcher(folder) { IncludeSubdirectories = false, NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName };
-                watcher.Created += (_, e) => _ui.BeginInvoke(() => { _names.Created(e.FullPath); _nativeSnapshot = null; Restart(_syncTimer); });
+                watcher.Created += (_, e) => _ui.BeginInvoke(() => { _names.Created(e.FullPath, DateTime.UtcNow); _nativeSnapshot = null; Restart(_syncTimer); });
                 watcher.Deleted += (_, e) => _ui.BeginInvoke(() =>
                 {
                     // A save through a backup copy moved the original's place to the backup name; it goes back.
@@ -454,8 +453,10 @@ internal sealed class DesktopController
                 {
                     _nativeSnapshot = null;
                     // A rename onto a name that exists replaced that file, as an editor's safe save does, and the file
-                    // keeps its place.
-                    ApplyRename(e.OldFullPath, e.FullPath, _names.Renamed(e.OldFullPath, e.FullPath, DateTime.UtcNow));
+                    // keeps its place. While the folders are being listed the names are not known, and an entry the
+                    // layout keeps under the new name is then kept rather than lost.
+                    bool replacesExisting = _names.Renamed(e.OldFullPath, e.FullPath, DateTime.UtcNow) ?? LayoutEditor.HasPlace(_layout, e.FullPath);
+                    ApplyRename(e.OldFullPath, e.FullPath, replacesExisting);
                     Restart(_syncTimer);
                 });
                 // Lost events leave the list of names wrong, so it is read again.
@@ -475,15 +476,23 @@ internal sealed class DesktopController
         new[] { Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory) }
             .Where(folder => folder.Length > 0 && Directory.Exists(folder)).Distinct(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Lists the desktop folders on a worker thread, because a redirected or cloud desktop can take long to list. Events
+    /// that arrive meanwhile are recorded and applied to the result on this thread.
+    /// </summary>
     private void ListDesktopNames()
     {
-        var names = new List<string>();
-        foreach (string folder in DesktopFolders())
+        long listing = _names.BeginListing();
+        Task.Run(() =>
         {
-            try { names.AddRange(Directory.EnumerateFileSystemEntries(folder)); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Log.Write($"Listing {folder} failed: {ex.Message}"); }
-        }
-        _names.Reset(names);
+            var names = new List<string>();
+            foreach (string folder in DesktopFolders())
+            {
+                try { names.AddRange(Directory.EnumerateFileSystemEntries(folder)); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Log.Write($"Listing {folder} failed: {ex.Message}"); }
+            }
+            _ui.BeginInvoke(() => _names.CompleteListing(listing, names));
+        });
     }
 
     private void ApplyRename(string oldId, string newId, bool replacesExisting)

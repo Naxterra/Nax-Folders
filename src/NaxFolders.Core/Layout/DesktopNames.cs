@@ -3,56 +3,119 @@ namespace NaxFolders.Core.Layout;
 /// <summary>
 /// The names that exist in the desktop folders right now, kept current by every file system event. A rename has to know
 /// whether its new name was taken until that moment, and Explorer's last icon reading is often older than the events or
-/// missing, so the answer comes from this list instead. It also remembers recent renames for a short time, so a save that
-/// first moves the original to a backup name and then deletes that backup can give the original's place back.
+/// missing, so the answer comes from this list instead. It also follows recent renames for a short time, so a save that
+/// first moves the original to a backup name, writes a new file under the original name and then deletes the backup can
+/// give the original its place back.
 /// </summary>
 public sealed class DesktopNames
 {
-    /// <summary>How long a rename away from a name is remembered for the backup save pattern.</summary>
+    /// <summary>How long a rename away from a name is followed for the backup save pattern.</summary>
     public static readonly TimeSpan BackupWindow = TimeSpan.FromSeconds(30);
 
-    private readonly HashSet<string> _present = new(StringComparer.OrdinalIgnoreCase);
-    private readonly List<(string From, string To, DateTime At)> _movedAway = [];
+    private sealed class Move(string from, string to, DateTime at)
+    {
+        public string From { get; } = from;
+        public string To { get; } = to;
+        public DateTime At { get; } = at;
+        /// <summary>A new file has taken the name the original left.</summary>
+        public bool Refilled { get; set; }
+    }
+
+    private HashSet<string> _present = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<Move> _moves = [];
+    private readonly Dictionary<string, DateTime> _fresh = new(StringComparer.OrdinalIgnoreCase);
+    private List<Action<HashSet<string>>>? _sinceListing;
+    private long _listing;
+    private bool _listed;
+
+    /// <summary>
+    /// False until a listing of the folders has completed, and again while a new one runs after lost events. A listing
+    /// may already contain the result of an event that is handled after it, so no rename is judged against it then.
+    /// </summary>
+    public bool IsKnown => _listed && _sinceListing is null;
 
     public bool Contains(string id) => _present.Contains(id);
 
-    /// <summary>Starts over from a listing of the folders, for example after the watcher lost events.</summary>
-    public void Reset(IEnumerable<string> ids)
+    /// <summary>
+    /// Starts a listing of the folders. Every event from now on is also recorded, so the result of the listing can be
+    /// brought up to date when it arrives. Renames followed so far are dropped, because events may have been lost.
+    /// </summary>
+    public long BeginListing()
     {
-        _present.Clear();
-        _present.UnionWith(ids);
-        _movedAway.Clear();
+        _sinceListing = [];
+        _moves.Clear();
+        _fresh.Clear();
+        return ++_listing;
     }
 
-    public void Created(string id) => _present.Add(id);
-
-    /// <summary>Returns true when the new name was taken until this rename replaced that file.</summary>
-    public bool Renamed(string oldId, string newId, DateTime now)
+    /// <summary>
+    /// Takes the result of the listing that <paramref name="listing"/> started and applies the events recorded since it
+    /// began. Each event fixes whether the names it touches exist, so applying them in order gives the current state
+    /// whatever moment the listing saw. The result of a listing that a newer one replaced is ignored.
+    /// </summary>
+    public void CompleteListing(long listing, IEnumerable<string> ids)
     {
-        bool caseOnly = string.Equals(oldId, newId, StringComparison.OrdinalIgnoreCase);
-        bool replacesExisting = !caseOnly && _present.Contains(newId);
-        _present.Remove(oldId);
-        _present.Add(newId);
+        if (listing != _listing || _sinceListing is null) return;
+        var present = new HashSet<string>(ids, StringComparer.OrdinalIgnoreCase);
+        foreach (Action<HashSet<string>> change in _sinceListing) change(present);
+        _present = present;
+        _sinceListing = null;
+        _listed = true;
+    }
+
+    public void Created(string id, DateTime now)
+    {
+        Change(present => present.Add(id));
         Prune(now);
-        if (!caseOnly) _movedAway.Add((oldId, newId, now));
+        _fresh[id] = now;
+        foreach (Move move in _moves.Where(move => Same(move.From, id))) move.Refilled = true;
+    }
+
+    /// <summary>
+    /// Returns whether the new name was taken until this rename replaced that file, or null while the list is not known.
+    /// </summary>
+    public bool? Renamed(string oldId, string newId, DateTime now)
+    {
+        bool caseOnly = Same(oldId, newId);
+        bool? replacesExisting = IsKnown ? !caseOnly && _present.Contains(newId) : null;
+        Change(present => { present.Remove(oldId); present.Add(newId); });
+        Prune(now);
+        if (caseOnly) return replacesExisting;
+        bool fresh = _fresh.Remove(oldId);
+        // A backup that is renamed again, an original name that moves on, a rename onto the backup and a file that is not
+        // new taking the original name all end the pattern.
+        _moves.RemoveAll(move => Same(move.To, oldId) || Same(move.From, oldId) || Same(move.To, newId) || (Same(move.From, newId) && !fresh));
+        foreach (Move move in _moves.Where(move => Same(move.From, newId))) move.Refilled = true;
+        _moves.Add(new Move(oldId, newId, now));
         return replacesExisting;
     }
 
     /// <summary>
-    /// Records a deletion. When the deleted name received a file that was renamed away from another name a moment ago,
-    /// and a file with that other name exists again, this was a save through a backup copy: the method returns the rename
-    /// that gives the original name its place back. Otherwise it returns null.
+    /// Records a deletion. When the deleted name is a backup that took a file from another name a moment ago, and a new
+    /// file has taken that other name since, this was a save through a backup copy: the method returns the rename that
+    /// gives the original name its place back. Otherwise it returns null.
     /// </summary>
     public (string OldId, string NewId)? Deleted(string id, DateTime now)
     {
-        _present.Remove(id);
+        Change(present => present.Remove(id));
         Prune(now);
-        int index = _movedAway.FindLastIndex(move => string.Equals(move.To, id, StringComparison.OrdinalIgnoreCase));
-        if (index < 0) return null;
-        (string from, _, _) = _movedAway[index];
-        _movedAway.RemoveAt(index);
-        return _present.Contains(from) ? (id, from) : null;
+        _fresh.Remove(id);
+        Move? backup = _moves.LastOrDefault(move => Same(move.To, id) && move.Refilled);
+        _moves.RemoveAll(move => Same(move.To, id) || Same(move.From, id));
+        return backup is null ? null : (id, backup.From);
     }
 
-    private void Prune(DateTime now) => _movedAway.RemoveAll(move => now - move.At > BackupWindow || move.At > now);
+    private void Change(Action<HashSet<string>> change)
+    {
+        change(_present);
+        _sinceListing?.Add(change);
+    }
+
+    private void Prune(DateTime now)
+    {
+        _moves.RemoveAll(move => now - move.At > BackupWindow || move.At > now);
+        foreach (string id in _fresh.Where(pair => now - pair.Value > BackupWindow || pair.Value > now).Select(pair => pair.Key).ToList()) _fresh.Remove(id);
+    }
+
+    private static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 }

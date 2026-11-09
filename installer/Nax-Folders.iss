@@ -52,6 +52,8 @@ SetupIconFile={#IconPath}
 ; The running app is asked to end in PrepareToInstall, so it can give Explorer its icons back first.
 CloseApplications=no
 UninstallDisplayIcon={app}\{#AppExeName}
+; The publish folder holds LICENSE and THIRD-PARTY-NOTICES.txt, so both are installed into {app} as well.
+LicenseFile={#SourceDir}\LICENSE
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

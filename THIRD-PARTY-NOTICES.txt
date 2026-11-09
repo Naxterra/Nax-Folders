@@ -1,0 +1,20 @@
+Nax-Folders third-party notices
+
+This file lists the components from other authors that are shipped with Nax-Folders. They are not covered by the Nax Source-Available License and remain under their own licenses.
+
+1. Microsoft Windows SDK projection for .NET
+
+Files: Microsoft.Windows.SDK.NET.dll and WinRT.Runtime.dll
+Package: Microsoft.Windows.SDK.NET.Ref 10.0.19041.87 (file versions 10.0.19041.86 and 2.3.1.54291)
+Copyright: (c) Microsoft Corporation. All rights reserved.
+License: Microsoft Software License Terms for the Windows SDK, published at https://aka.ms/WinSDKLicenseURL. The package names only this address and contains no copy of the license text.
+
+The .NET SDK adds these two files because the app targets Windows 10 version 2004 (build 19041) to use Windows APIs.
+
+2. Microsoft C and C++ runtime library
+
+The Explorer module NaxFolders.Shell.dll is built with Microsoft Visual C++ and statically links the Microsoft C and C++ runtime library. Microsoft permits distributing this runtime code as part of an application under the license terms of Visual Studio, and it remains under those terms.
+
+Not included
+
+The app runs on the Microsoft .NET Desktop Runtime, which is not shipped with Nax-Folders. It is installed separately and remains under Microsoft's own license terms.

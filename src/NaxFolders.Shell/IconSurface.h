@@ -61,6 +61,8 @@ namespace nax
         HDC Dc = nullptr;
         DWORD* Pixels = nullptr;
         int Width = 0, Height = 0;
+        unsigned long long Fingerprint = 0;
+        bool Dirty = false;
         ArgbSurface(int width, int height) : Width(width), Height(height)
         {
             BITMAPINFO info = {};
@@ -100,13 +102,15 @@ namespace nax
             }
             BitBlt(found->second->Dc, copy.left - slot.Rect.left, copy.top - slot.Rect.top,
                 copy.right - copy.left, copy.bottom - copy.top, dc, copy.left, copy.top, SRCCOPY);
+            found->second->Dirty = true;
             RestoreDC(found->second->Dc, saved);
             DeleteObject(region);
         }
     public:
         int LastFailure = 0;
         bool LastPresentCached = false;
-        void Reset() { icons_.clear(); slots_.clear(); frame_.reset(); presentation_.reset(); presentationAreas_.clear(); }
+        unsigned long long Revision = 0;
+        void Reset() { icons_.clear(); slots_.clear(); frame_.reset(); presentation_.reset(); presentationAreas_.clear(); Revision++; }
         bool Present(HDC dc)
         {
             LastPresentCached = false;
@@ -130,7 +134,7 @@ namespace nax
         }
 
         template<typename Hidden, typename Identity>
-        bool Begin(HWND list, HDC dc, Hidden isHidden, Identity identity, bool reuseLayout = false, bool trustLayout = false)
+        bool Begin(HWND list, HDC dc, Hidden isHidden, Identity identity, bool reuseLayout = false, bool trustLayout = false, bool restore = true)
         {
             LastFailure = 1;
             RECT client = {};
@@ -154,9 +158,15 @@ namespace nax
                     if (!SendMessageW(list, LVM_GETITEMRECT, slot.Index, reinterpret_cast<LPARAM>(&rect)) || !EqualRect(&rect, &slot.Rect)) { reuse = false; break; }
                 }
             }
-            if (reuse) for (Slot& slot : slots_) slot.Hidden = isHidden(slot.Index);
+            if (reuse) for (Slot& slot : slots_)
+            {
+                bool hidden = isHidden(slot.Index);
+                if (hidden != slot.Hidden) Revision++;
+                slot.Hidden = hidden;
+            }
             else
             {
+                Revision++;
                 slots_.clear();
                 std::unordered_set<std::string> alive;
                 long long pixels = 0;
@@ -190,9 +200,12 @@ namespace nax
 
             // Restore a pure icon plane before Explorer paints this frame. Changed items can now be repainted without
             // retaining a previous fence background; unchanged items retain their actual Explorer-rendered pixels.
-            frame_->Clear();
-            BlendIcons(frame_->Dc);
-            BitBlt(dc, 0, 0, width, height, frame_->Dc, 0, 0, SRCCOPY);
+            if (restore)
+            {
+                frame_->Clear();
+                BlendIcons(frame_->Dc);
+                BitBlt(dc, 0, 0, width, height, frame_->Dc, 0, 0, SRCCOPY);
+            }
             LastFailure = 0;
             return true;
         }
@@ -208,11 +221,74 @@ namespace nax
             }
         }
 
+        void Capture(HDC dc)
+        {
+            for (const Slot& slot : slots_) if (!slot.Hidden) CopyIcon(slot, dc);
+            FinishCapture();
+        }
+
+        void CaptureItem(int index, HDC dc)
+        {
+            for (const Slot& slot : slots_) if (slot.Index == index && !slot.Hidden) { CopyIcon(slot, dc); break; }
+        }
+
+        void FinishCapture()
+        {
+            GdiFlush();
+            bool changed = false;
+            for (auto& entry : icons_)
+            {
+                auto& icon = entry.second;
+                if (!icon->Dirty) continue;
+                icon->Dirty = false;
+                unsigned long long hash = 14695981039346656037ULL;
+                for (size_t i = 0, count = static_cast<size_t>(icon->Width) * icon->Height; i < count; i++)
+                {
+                    if (!(icon->Pixels[i] >> 24)) icon->Pixels[i] = 0;
+                    hash = (hash ^ icon->Pixels[i]) * 1099511628211ULL;
+                }
+                if (hash != icon->Fingerprint) { icon->Fingerprint = hash; changed = true; }
+            }
+            if (changed) Revision++;
+        }
+
+        void PreserveIcons(ArgbSurface& backdrop, BYTE opacity = 255)
+        {
+            // The layered child is composited over DefView's retained icon bitmap. Keep its glyphs unchanged:
+            // overlay RGB = background RGB * (1 - icon alpha) + icon RGB * background alpha; alpha stays unchanged.
+            // Compositing this overlay yields icon OVER background OVER wallpaper, including translucent edges.
+            GdiFlush();
+            RECT client = {0, 0, backdrop.Width, backdrop.Height};
+            std::vector<BYTE> visited(static_cast<size_t>(backdrop.Width) * backdrop.Height);
+            for (const Slot& slot : slots_)
+            {
+                if (slot.Hidden) continue;
+                RECT clip = {}; if (!IntersectRect(&clip, &client, &slot.Rect)) continue;
+                const auto& icon = icons_.at(slot.Id);
+                for (int y = clip.top; y < clip.bottom; y++) for (int x = clip.left; x < clip.right; x++)
+                {
+                    size_t offset = static_cast<size_t>(y) * backdrop.Width + x;
+                    DWORD& background = backdrop.Pixels[offset];
+                    DWORD alpha = background >> 24;
+                    if (!alpha || visited[offset]) continue;
+                    DWORD pixel = icon->Pixels[static_cast<size_t>(y - slot.Rect.top) * icon->Width + x - slot.Rect.left];
+                    DWORD coverage = (pixel >> 24) * opacity / 255;
+                    if (!coverage) continue;
+                    visited[offset] = 1;
+                    auto channel = [&](int shift)
+                    {
+                        return (((background >> shift) & 255) * (255 - coverage) + ((pixel >> shift) & 255) * opacity / 255 * alpha + 127) / 255;
+                    };
+                    background = (alpha << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0);
+                }
+            }
+        }
+
         template<typename Paint>
         void End(HDC dc, Paint background, BYTE opacity = 255, const std::vector<RECT>& backgroundAreas = {})
         {
             if (!frame_) return;
-            for (const Slot& slot : slots_) if (!slot.Hidden) CopyIcon(slot, dc);
+            Capture(dc);
             frame_->Clear();
             background(frame_->Dc);
             BlendIcons(frame_->Dc, opacity);

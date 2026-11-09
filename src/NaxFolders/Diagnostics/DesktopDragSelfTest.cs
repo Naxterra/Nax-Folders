@@ -31,7 +31,8 @@ internal static class DesktopDragSelfTest
             PreviewError = Values[8].X, PreviewWidth = Values[8].Y, PreviewHeight = Values[9].X, PreviewIconic = Values[9].Y,
             PaintBatches = Values[10].X, SuppressedPaints = Values[10].Y, RepaintMessage = Values[11].X, StateMessage = Values[11].Y,
             Replays = Values[12].X, TotalReplayMs = Values[12].Y / 1000.0, MaxReplayMs = Values[13].X / 1000.0, FastReplays = Values[13].Y,
-            NestedPaints = Values[14].X, MaxDrawDepth = Values[14].Y };
+            NestedPaints = Values[14].X, MaxDrawDepth = Values[14].Y,
+            ObservedFrames = Values[15].X, IconUploads = Values[15].Y, BackgroundUpdates = Values[16].X, BackgroundError = Values[16].Y };
     }
 
     public static int Run(string folder, bool visual, bool scroll = false, bool exitWhileScrolled = false)
@@ -68,7 +69,7 @@ internal static class DesktopDragSelfTest
             }
             controller.DiagnosticEvent += (e, points) =>
             {
-                if (e.Kind == ShellEventKind.DragProfile && points.Count >= 15) pending?.TrySetResult(new Profile(e, points));
+                if (e.Kind == ShellEventKind.DragProfile && points.Count >= 17) pending?.TrySetResult(new Profile(e, points));
             };
             void Send(int operation, int index = 0, int x = 0, int y = 0)
             {
@@ -142,12 +143,20 @@ internal static class DesktopDragSelfTest
                 });
                 try { await Task.Delay(1200); await WaitReady(); }
                 finally { probeCancellation.Cancel(); await probe; }
+                Profile settled = await ReadProfile();
+                // Watch the tail, not just the drop handler: repeated uploads several seconds later were invisible to
+                // the former latency-only check. The background is independent and ordinary icon paints are read-only.
+                await Task.Delay(5000); CheckCancellation();
                 Profile profile = await ReadProfile();
-                if (profile.Values.Count > 15)
+                int tailUploads = profile.Values[15].Y - settled.Values[15].Y;
+                int tailBackgrounds = profile.Values[16].X - settled.Values[16].X;
+                if (tailUploads != 0 || tailBackgrounds != 0 || profile.Values[16].Y != 0)
+                    throw new InvalidOperationException($"{name}: post-drop tail still wrote icons/backgrounds ({tailUploads}/{tailBackgrounds}), backdrop error={profile.Values[16].Y}.");
+                if (profile.Values.Count > 17)
                 {
                     using var explorer = Process.GetProcessesByName("explorer").Single();
                     var modules = explorer.Modules.Cast<ProcessModule>().ToArray();
-                    File.WriteAllLines(Path.Combine(folder, "paint-stack.txt"), profile.Values.Skip(15).Select(p =>
+                    File.WriteAllLines(Path.Combine(folder, "paint-stack.txt"), profile.Values.Skip(17).Select(p =>
                     {
                         long address = unchecked((long)(((ulong)(uint)p.Y << 32) | (uint)p.X));
                         ProcessModule? module = modules.FirstOrDefault(m => address >= m.BaseAddress.ToInt64() && address - m.BaseAddress.ToInt64() < m.ModuleMemorySize);
@@ -163,6 +172,7 @@ internal static class DesktopDragSelfTest
                     SettleObservationMs = settle.Elapsed.TotalMilliseconds,
                     MaxPostDropResponseMs = responsiveness.Count > 0 ? responsiveness.Max() : 0,
                     ResponseSamples = responsiveness.Count,
+                    TailObservationMs = 5000, TailIconUploads = tailUploads, TailBackgroundUpdates = tailBackgrounds,
                     controller.DiagnosticMaxReadMs, controller.DiagnosticMaxMoveMs, controller.DiagnosticReadTrace, Native = profile.Metrics });
                 File.WriteAllText(Path.Combine(folder, "batch-probe.txt"), $"List: {DesktopPaintBatch.LastWindow}; expected list: {list}; reply: {DesktopPaintBatch.LastReply}; error: {DesktopPaintBatch.LastError}; process: {Environment.ProcessId}");
                 File.WriteAllText(Path.Combine(folder, "metrics.json"), JsonSerializer.Serialize(results, new JsonSerializerOptions { WriteIndented = true }));
@@ -397,6 +407,7 @@ internal static class DesktopDragSelfTest
         try { Marshal.Copy(bytes, 0, buffer, bytes.Length); return Marshal.PtrToStructure<SharedState>(buffer); }
         finally { Marshal.FreeHGlobal(buffer); }
     }
+
     [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
 }

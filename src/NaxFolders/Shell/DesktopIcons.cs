@@ -85,7 +85,7 @@ internal sealed class DesktopIcons
         if (targets.Count == 0) return true;
         if (stillCurrent?.Invoke() == false) return false;
         IFolderView view = View();
-        using var paintBatch = batchPaints ? new DesktopPaintBatch() : null;
+        using var paintBatch = batchPaints ? new DesktopPaintBatch(positions: true) : null;
         var pidls = new List<IntPtr>();
         var points = new List<Win32.POINT>();
         try

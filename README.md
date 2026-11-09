@@ -25,7 +25,7 @@ Tab and folder-portal models remain in the core library, but the current native 
 
 ## How it works
 
-A native C++ module runs on Explorer's desktop thread and draws fences behind Explorer's own icons. The WPF controller manages layout, settings, categorization and synchronization. Layout changes reposition desktop icons without moving or renaming their files.
+A native C++ module runs on Explorer's desktop thread. Fence backgrounds use a separate layer, leaving ordinary icon paints to Explorer. Cached icon pixels preserve glyph colors and provide the moving fence preview. The WPF controller manages layout, settings, categorization and synchronization. Layout changes reposition desktop icons without moving or renaming their files.
 
 Explorer's "Show desktop icons" setting is not changed. The module stops drawing and restores normal icon visibility when the controller exits. It also watches the controller's lifetime so it can detach after an unexpected exit. Content-named module copies allow updates without replacing a DLL still loaded in Explorer.
 

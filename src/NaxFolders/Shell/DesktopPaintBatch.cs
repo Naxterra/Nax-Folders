@@ -11,10 +11,10 @@ internal sealed class DesktopPaintBatch : IDisposable
     internal static long LastWindow { get; private set; }
     internal static long LastReply { get; private set; }
     internal static int LastError { get; private set; }
-    public DesktopPaintBatch()
+    public DesktopPaintBatch(bool positions = false)
     {
         IntPtr list = ExplorerWindows.FindIconList();
-        _list = list != IntPtr.Zero && Send(list, 1) ? list : IntPtr.Zero;
+        _list = list != IntPtr.Zero && Send(list, positions ? 2 : 1) ? list : IntPtr.Zero;
     }
     public void Dispose()
     {

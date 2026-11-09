@@ -39,6 +39,9 @@ namespace
     {
         SetWindowSubclass(g_list, ListProc, SubclassId, 0);
         g_icons.Reset();
+        g_backdrop.Reset(); g_capturing = false; g_needsWakePaint = false;
+        g_observedFrames = 0; g_iconUploads = 0;
+        KillTimer(g_list, PaintBatchTimer); g_paintBatchDepth = 0; g_paintDeferred = false; g_batchMoves = false;
         g_drawDepth = 0; g_buffering = false; g_replaying = false; g_currentListMessage = 0; g_itemKeys.clear();
         g_scrollFence = -1; g_wheelFence = -1; g_wheelRemainder = 0;
         g_itemLayoutReusable = false;
@@ -620,6 +623,88 @@ namespace
         Require(preview.Pixels[(first.top + 5) * 600 + first.left + 5] == Marker, "preview omitted its own icon");
         Require(preview.Pixels[(second.top + 5) * 600 + second.left + 5] == 0, "preview captured a neighboring fence's icon");
     }
+    void OrdinaryPaintIsReadOnly()
+    {
+        Reset(); Surface surface; surface.Mark(ItemRect(0));
+        Require(g_backdrop.Update(g_list, g_defView, g_instance, 1, [](ArgbSurface& image) { PaintFences(image.Dc); }), "native backdrop failed");
+        Require(g_backdrop.Ready(), "native backdrop is not ready");
+        GdiFlush(); std::vector<DWORD> original(surface.Image.Pixels, surface.Image.Pixels + 600 * 300);
+        for (int frame = 0; frame < 100; frame++) Frame(surface);
+        Require(std::equal(original.begin(), original.end(), surface.Image.Pixels), "ordinary Explorer painting erased or replaced its icon target");
+        Require(g_observedFrames == 100 && g_iconUploads == 0, "ordinary paints uploaded our full icon plane");
+        Require(g_backdrop.Updates == 1, "ordinary paints repeatedly redrew the fence background");
+        Require(!g_framePending && !g_framePosted, "ordinary paints scheduled another repaint");
+        Require(SendMessageW(g_backdrop.Window(), WM_NCHITTEST, 0, 0) == HTTRANSPARENT, "the backdrop intercepted desktop input");
+        g_backdrop.Reset();
+    }
+    int redrawToggles;
+    LRESULT CALLBACK CountRedrawToggles(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR)
+    {
+        if (message == WM_SETREDRAW) redrawToggles++;
+        return DefSubclassProc(hwnd, message, wParam, lParam);
+    }
+    void ReadBatchDoesNotRepaint()
+    {
+        Reset(); LONG_PTR style = GetWindowLongPtrW(g_list, GWL_STYLE);
+        SetWindowLongPtrW(g_list, GWL_STYLE, style | WS_VISIBLE);
+        redrawToggles = 0; SetWindowSubclass(g_list, CountRedrawToggles, 0x4242, 0);
+        g_itemLayoutReusable = true;
+        for (int read = 0; read < 80; read++) { Require(StartPaintBatch(), "read batch failed"); EndPaintBatch(); }
+        Require(redrawToggles == 0, "shell reads changed Explorer's visibility/redraw state");
+        Require(!g_framePosted && g_itemLayoutReusable, "unchanged reads queued full repaint or discarded geometry");
+        Require(StartPaintBatch(true), "position batch failed"); EndPaintBatch();
+        Require(g_framePosted && !g_itemLayoutReusable, "a position transaction failed to request its changed frame");
+        RemoveWindowSubclass(g_list, CountRedrawToggles, 0x4242);
+        SetWindowLongPtrW(g_list, GWL_STYLE, style);
+    }
+    void BackdropPreservesColors()
+    {
+        Reset(); Surface source; RECT rect = ItemRect(0);
+        Require(g_icons.Begin(g_list, source.Image.Dc, [](int) { return false; }, [](int) { return std::string("glyph"); }, false, false, false), "glyph capture failed");
+        auto over = [](DWORD top, DWORD bottom)
+        {
+            DWORD inverse = 255 - (top >> 24);
+            auto c = [&](int shift) { return min(255U, ((top >> shift) & 255) + (((bottom >> shift) & 255) * inverse + 127) / 255); };
+            return (c(24) << 24) | (c(16) << 16) | (c(8) << 8) | c(0);
+        };
+        size_t offset = static_cast<size_t>(rect.top + 5) * 600 + rect.left + 5;
+        for (DWORD alpha : {0U, 1U, 64U, 128U, 192U, 254U, 255U}) for (BYTE opacity : {BYTE(0), BYTE(64), BYTE(128), BYTE(255)})
+        {
+            DWORD icon = (alpha << 24) | ((180 * alpha / 255) << 16) | ((92 * alpha / 255) << 8) | (240 * alpha / 255);
+            source.Image.Pixels[offset] = icon; g_icons.Capture(source.Image.Dc);
+            auto scale = [&](int shift) { return ((icon >> shift) & 255) * opacity / 255; };
+            DWORD shown = (scale(24) << 24) | (scale(16) << 16) | (scale(8) << 8) | scale(0);
+            for (DWORD background : {0x40201008U, 0xC0182430U, 0xFF305010U}) for (DWORD wallpaper : {0xFF000000U, 0xFFCCDDEEU})
+            {
+                ArgbSurface image(600, 300); image.Clear(); image.Pixels[offset] = background;
+                g_icons.PreserveIcons(image, opacity);
+                DWORD actual = over(image.Pixels[offset], over(shown, wallpaper));
+                DWORD expected = over(shown, over(background, wallpaper));
+                for (int shift : {0, 8, 16, 24})
+                    Require(std::abs(static_cast<int>((actual >> shift) & 255) - static_cast<int>((expected >> shift) & 255)) <= 2,
+                        "independent background tinted a glyph or translucent edge");
+            }
+        }
+    }
+    void CaptureOnlyPaintedItem()
+    {
+        Reset(); ExtraItems extra(1);
+        POINT next = {220, 100}; SendMessageW(g_list, LVM_SETITEMPOSITION32, 1, reinterpret_cast<LPARAM>(&next));
+        Surface source; RECT first = ItemRect(0), second = ItemRect(1);
+        IconSurface captured;
+        Require(captured.Begin(g_list, source.Image.Dc, [](int) { return false; }, [](int index) { return std::to_string(index); }, false, false, false), "capture layout failed");
+        source.Mark(first); source.Mark(second); captured.Capture(source.Image.Dc);
+        size_t firstPixel = static_cast<size_t>(first.top + 5) * 600 + first.left + 5;
+        size_t secondPixel = static_cast<size_t>(second.top + 5) * 600 + second.left + 5;
+        ArgbSurface initial(600, 300); initial.Clear(); captured.BlendIcons(initial.Dc); GdiFlush();
+        Require(initial.Pixels[secondPixel] == Marker, "the initial second glyph was not captured");
+        source.Image.Pixels[secondPixel] = 0xFFFF0000;
+        source.Image.Pixels[firstPixel] = 0xFF204080;
+        captured.CaptureItem(0, source.Image.Dc); captured.FinishCapture();
+        ArgbSurface retained(600, 300); retained.Clear(); captured.BlendIcons(retained.Dc); GdiFlush();
+        Require(retained.Pixels[firstPixel] == 0xFF204080, "the actually repainted icon was not captured");
+        Require(retained.Pixels[secondPixel] == Marker, "a single-item paint recaptured unrelated pixels from the full target");
+    }
     void ViewportScrollbar()
     {
         Reset(); auto& fence = g_state.Fences[0];
@@ -687,6 +772,10 @@ int main()
     run("scrollbar_thumb_obeys_viewport_range_and_roll_state", "Thumb dragging reaches both content endpoints, clamps overshoots and disables the scrollbar on rolled fences.", ViewportScrollbar);
     run("drag_capture_flushes_pending_layout", "A drag cannot mark unpainted scroll geometry reusable or capture a previously queued page.", DragPendingLayout);
     run("drag_preview_excludes_overlapping_neighbors", "An overlapping fence's glyph stays out of the moving fence preview.", PreviewOwnership);
+    run("ordinary_explorer_paints_leave_the_icon_target_untouched", "One hundred ordinary paints do no erasing, icon-plane upload or fence redraw; the independent backdrop passes input through.", OrdinaryPaintIsReadOnly);
+    run("read_only_shell_batches_do_not_toggle_visibility_or_redraw", "Eighty unchanged shell readings preserve geometry and drawing state; only actual positioning schedules a new frame.", ReadBatchDoesNotRepaint);
+    run("independent_background_preserves_glyph_colors_and_alpha", "Compositing retains opaque and translucent glyph colors over light/dark wallpapers, including OLED opacity.", BackdropPreservesColors);
+    run("ordinary_paint_captures_only_the_drawn_item", "A single-item repaint refreshes that glyph and leaves unrelated retained pixels untouched even with a full-viewport DC clip.", CaptureOnlyPaintedItem);
     KillTimer(g_list, HoverTimer);
     RemoveWindowSubclass(g_list, ListProc, SubclassId);
     RemoveWindowSubclass(g_defView, DefViewProc, SubclassId); DestroyWindow(g_defView); g_icons.Reset(); ImageList_Destroy(images);

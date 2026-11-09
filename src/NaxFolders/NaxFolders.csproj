@@ -25,7 +25,7 @@
     <ShellModuleSource>$(MSBuildThisFileDirectory)..\NaxFolders.Shell\</ShellModuleSource>
     <ShellModule>$(ShellModuleSource)bin\x64\Release\NaxFolders.Shell.dll</ShellModule>
   </PropertyGroup>
-  <Target Name="BuildShellModule" BeforeTargets="BeforeBuild" Inputs="$(ShellModuleSource)NaxFolders.Shell.cpp;$(ShellModuleSource)Protocol.h;$(ShellModuleSource)IconSurface.h;$(ShellModuleSource)PreviewPacer.h;$(ShellModuleSource)EdgeSnapping.h;$(ShellModuleSource)Viewport.h" Outputs="$(ShellModule)">
+  <Target Name="BuildShellModule" BeforeTargets="BeforeBuild" Inputs="$(ShellModuleSource)NaxFolders.Shell.cpp;$(ShellModuleSource)Protocol.h;$(ShellModuleSource)IconSurface.h;$(ShellModuleSource)PreviewPacer.h;$(ShellModuleSource)EdgeSnapping.h;$(ShellModuleSource)Viewport.h;$(ShellModuleSource)DesktopBackdrop.h" Outputs="$(ShellModule)">
     <Exec Command="pwsh -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\..\scripts\build-shell.ps1&quot;" />
   </Target>
   <ItemGroup>

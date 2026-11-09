@@ -61,3 +61,7 @@ Command line options of `Nax-Folders.exe`:
 - `src/NaxFolders.Shell` is the native Explorer renderer and drag handler.
 - `tests/NaxFolders.Core.Tests` is a console test runner for the core library.
 - `tests/NaxFolders.Shell.Tests` exercises native rendering, cached pixels, clipping, drag pacing, ownership, snapping and OLED restoration in private test windows.
+
+## License
+
+This software is under the Nax Source-Available License 1.0. You may install and use the official release builds, privately and at work, and you may read the source code. Modifying the software, redistributing it and selling it need the written permission of the owner. See [LICENSE](LICENSE).

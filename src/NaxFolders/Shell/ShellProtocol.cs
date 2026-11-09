@@ -103,8 +103,15 @@ internal struct ShellEvent
 internal static class ShellProtocol
 {
     public const uint StateMagic = 0x4E414653;
-    public const uint StateVersion = 8;
+    // Version 9: Sequence is zero while a publication is written.
+    public const uint StateVersion = 9;
     public const int MaxOwners = 4096;
+    public const int MinHeaderHeight = 16;
+    public const int MaxHeaderHeight = 160;
+    public const int MinFontHeight = 10;
+    public const int MaxFontHeight = 96;
+    /// <summary>Byte offset of SharedState.Sequence.</summary>
+    public const int SequenceOffset = 8;
     public const int MaxFences = 64;
     public const int TitleLength = 64;
     public const string StateMappingName = @"Local\Naxterra.NaxFolders.Shell.State";

@@ -83,6 +83,7 @@ namespace nax
         struct Slot { std::string Id; int Index; RECT Rect; bool Hidden; };
         std::unordered_map<std::string, std::unique_ptr<ArgbSurface>> icons_;
         std::vector<Slot> slots_;
+        std::vector<BYTE> visited_;
         std::unique_ptr<ArgbSurface> frame_;
         std::unique_ptr<PresentationSurface> presentation_;
         std::vector<RECT> presentationAreas_;
@@ -110,7 +111,7 @@ namespace nax
         int LastFailure = 0;
         bool LastPresentCached = false;
         unsigned long long Revision = 0;
-        void Reset() { icons_.clear(); slots_.clear(); frame_.reset(); presentation_.reset(); presentationAreas_.clear(); Revision++; }
+        void Reset() { icons_.clear(); slots_.clear(); visited_ = {}; frame_.reset(); presentation_.reset(); presentationAreas_.clear(); Revision++; }
         bool Present(HDC dc)
         {
             LastPresentCached = false;
@@ -202,6 +203,8 @@ namespace nax
             // retaining a previous fence background; unchanged items retain their actual Explorer-rendered pixels.
             if (restore)
             {
+                // The identity callbacks above can pump messages; a reset meanwhile must not leave a freed frame in use.
+                if (!frame_ || !frame_->Valid()) { LastFailure = 5; return false; }
                 frame_->Clear();
                 BlendIcons(frame_->Dc);
                 BitBlt(dc, 0, 0, width, height, frame_->Dc, 0, 0, SRCCOPY);
@@ -259,7 +262,17 @@ namespace nax
             // Compositing this overlay yields icon OVER background OVER wallpaper, including translucent edges.
             GdiFlush();
             RECT client = {0, 0, backdrop.Width, backdrop.Height};
-            std::vector<BYTE> visited(static_cast<size_t>(backdrop.Width) * backdrop.Height);
+            // Overlapping icons are blended once per pixel. The marks cover only the icons' bounding box and reuse one
+            // buffer, instead of allocating a desktop-sized one on every backdrop update.
+            RECT bounds = {};
+            for (const Slot& slot : slots_)
+            {
+                RECT clip = {};
+                if (!slot.Hidden && IntersectRect(&clip, &client, &slot.Rect)) UnionRect(&bounds, &bounds, &clip);
+            }
+            if (IsRectEmpty(&bounds)) return;
+            int boundsWidth = bounds.right - bounds.left;
+            visited_.assign(static_cast<size_t>(boundsWidth) * (bounds.bottom - bounds.top), 0);
             for (const Slot& slot : slots_)
             {
                 if (slot.Hidden) continue;
@@ -268,13 +281,14 @@ namespace nax
                 for (int y = clip.top; y < clip.bottom; y++) for (int x = clip.left; x < clip.right; x++)
                 {
                     size_t offset = static_cast<size_t>(y) * backdrop.Width + x;
+                    size_t mark = static_cast<size_t>(y - bounds.top) * boundsWidth + (x - bounds.left);
                     DWORD& background = backdrop.Pixels[offset];
                     DWORD alpha = background >> 24;
-                    if (!alpha || visited[offset]) continue;
+                    if (!alpha || visited_[mark]) continue;
                     DWORD pixel = icon->Pixels[static_cast<size_t>(y - slot.Rect.top) * icon->Width + x - slot.Rect.left];
                     DWORD coverage = (pixel >> 24) * opacity / 255;
                     if (!coverage) continue;
-                    visited[offset] = 1;
+                    visited_[mark] = 1;
                     auto channel = [&](int shift)
                     {
                         return (((background >> shift) & 255) * (255 - coverage) + ((pixel >> shift) & 255) * opacity / 255 * alpha + 127) / 255;

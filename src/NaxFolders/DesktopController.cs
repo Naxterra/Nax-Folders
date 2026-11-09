@@ -59,6 +59,14 @@ internal sealed class DesktopController
     private TaskCompletionSource<DesktopSnapshot?>? _snapshotRequest;
     private int _snapshotRequestNumber;
     private List<Guid> _published = [];
+    private readonly Dictionary<uint, List<Guid>> _publishedBySequence = [];
+    /// <summary>Desktop renames of this session in order, applied again to a layout that undo or redo restores.</summary>
+    private readonly List<(string OldId, string NewId)> _renames = [];
+    private bool _autoArrangeShown;
+    private readonly DateTime _startedAt = DateTime.Now;
+    private static readonly TimeSpan ForgetSettleTime = TimeSpan.FromHours(1);
+    private int _attachFailures;
+    private const int MaxAttachFailures = 6;
     private bool _hiddenAll;
     private bool _syncing;
     private bool _dragActive;
@@ -145,7 +153,8 @@ internal sealed class DesktopController
             _bridge.AttachFailed += reason =>
             {
                 Log.Write("Attaching to Explorer failed: " + reason);
-                _tray?.ShowBalloon(Loc.ProblemTitle, Loc.AttachFailed, warning: true);
+                // One warning per run of failures. The watchdog tries a few more times, then waits for an Explorer restart.
+                if (_attachFailures++ == 0) _tray?.ShowBalloon(Loc.ProblemTitle, Loc.AttachFailed, warning: true);
             };
             _progman = ExplorerWindows.Progman;
             if (!File.Exists(ModulePath)) throw new FileNotFoundException("The Explorer module is missing.", ModulePath);
@@ -260,7 +269,10 @@ internal sealed class DesktopController
     {
         if (_shuttingDown) return;
         if (_diagnostic) DiagnosticEvent?.Invoke(e, points);
-        Fence? fence = e.Fence >= 0 && e.Fence < _published.Count ? LayoutEditor.FindFence(_layout, _published[e.Fence]) : null;
+        // Fence moves and scrolls carry the sequence of the publication their index refers to; they can arrive late.
+        Fence? fence = e.Kind is ShellEventKind.FenceRectChanged or ShellEventKind.ScrollChanged
+            ? PublishedFence(e.Fence, (uint)e.ScreenX)
+            : PublishedFence(e.Fence, 0);
         var rect = new PixelRect(e.Left, e.Top, e.Right, e.Bottom);
         switch (e.Kind)
         {
@@ -273,6 +285,7 @@ internal sealed class DesktopController
                 Log.Write("The Explorer module attached.");
                 // A new attachment counts its drags from one again; messages of earlier ones carry another instance.
                 ResetDrag();
+                _attachFailures = 0;
                 _moduleInstance = e.Top;
                 _hoverExpandedFence = null;
                 Restart(_syncTimer);
@@ -344,6 +357,7 @@ internal sealed class DesktopController
         Log.Write("Explorer restarted.");
         _tray?.Add();
         _progman = ExplorerWindows.Progman;
+        _attachFailures = 0;
         _bridge?.Reset();
         _nativeSnapshot = null;
         _worker.Run(() =>
@@ -382,7 +396,7 @@ internal sealed class DesktopController
             OnExplorerRestarted();
             return;
         }
-        if (_bridge is { IsAttached: false } && !_attachBlocked && DateTime.Now - _lastAttachAttempt > TimeSpan.FromSeconds(10)) AttachModule();
+        if (_bridge is { IsAttached: false } && !_attachBlocked && _attachFailures < MaxAttachFailures && DateTime.Now - _lastAttachAttempt > TimeSpan.FromSeconds(10)) AttachModule();
     }
 
     private void OnDisplayChanged()
@@ -412,6 +426,10 @@ internal sealed class DesktopController
                 {
                     _nativeSnapshot = null;
                     LayoutEditor.RenameItem(_layout, e.OldFullPath, e.FullPath);
+                    _renames.Add((e.OldFullPath, e.FullPath));
+                    // Undo reaches only a limited number of states back; older renames are already in all of them.
+                    if (_renames.Count > 1000) _renames.RemoveAt(0);
+                    ScheduleSave();
                     Restart(_syncTimer);
                 });
                 watcher.EnableRaisingEvents = true;
@@ -487,7 +505,11 @@ internal sealed class DesktopController
 
     private void ReplaceLayout(string state)
     {
+        // A move computed for the layout before the undo must not be applied to the restored one.
+        _dragGeneration++;
+        Dictionary<string, DateTime> known = _layout.KnownItems;
         _layout = LayoutJson.Deserialize(state);
+        LayoutEditor.KeepIdentities(_layout, known, _renames);
         EnsureArrangement();
         ScheduleSave();
         Publish();
@@ -551,7 +573,7 @@ internal sealed class DesktopController
     {
         // Explorer's grid origin is read only while Explorer aligns icons to it; then every icon lies on it.
         (int X, int Y)? origin = snapshot.AlignToGrid ? FenceGrid.OriginOf(snapshot.Positions.Values.Where(point => !FenceViewport.IsParked(point)), snapshot.CellWidth, snapshot.CellHeight) : null;
-        return new((int)Math.Round(HeaderDip * Primary.Scale), snapshot.CellWidth, snapshot.CellHeight, (int)Math.Round(PaddingDip * Primary.Scale), origin, snapshot.AnchorInset);
+        return new(HeaderPixels, snapshot.CellWidth, snapshot.CellHeight, (int)Math.Round(PaddingDip * Primary.Scale), origin, snapshot.AnchorInset);
     }
 
     /// <summary>The work area of the monitor a fence is on, in the icon view's pixels.</summary>
@@ -618,8 +640,25 @@ internal sealed class DesktopController
                 }
         }
         _publishedGrid = CurrentShellGrid();
-        _bridge.Publish((int)Math.Round(HeaderDip * Primary.Scale), (int)Math.Round(FontDip * Primary.Scale), _hiddenAll, fences, _publishedGrid, _presentationOpacity, _diagnostic, owners);
+        uint sequence = _bridge.Publish(HeaderPixels, FontPixels, _hiddenAll, fences, _publishedGrid, _presentationOpacity, _diagnostic, owners);
+        // The module names fences by their index in the publication it acted on. A move or scroll reported after a newer
+        // publication still finds the right fence through that publication's sequence.
+        _publishedBySequence[sequence] = _published;
+        _publishedBySequence.Remove(sequence - PublicationsKept);
     }
+
+    private const uint PublicationsKept = 64;
+
+    /// <summary>The fence at an index of the publication with this sequence, or of the latest one when it is unknown.</summary>
+    private Fence? PublishedFence(int index, uint sequence)
+    {
+        List<Guid> published = _publishedBySequence.GetValueOrDefault(sequence) ?? _published;
+        return index >= 0 && index < published.Count ? LayoutEditor.FindFence(_layout, published[index]) : null;
+    }
+
+    // The module clamps the title bar and font to the same limits, so both sides snap fences to the same lines.
+    private int HeaderPixels => Math.Clamp((int)Math.Round(HeaderDip * Primary.Scale), ShellProtocol.MinHeaderHeight, ShellProtocol.MaxHeaderHeight);
+    private int FontPixels => Math.Clamp((int)Math.Round(FontDip * Primary.Scale), ShellProtocol.MinFontHeight, ShellProtocol.MaxFontHeight);
 
     /// <summary>Cell metrics are needed for scrolling even when Explorer's alignment setting is off.</summary>
     private ShellGrid? CurrentShellGrid() =>
@@ -630,7 +669,11 @@ internal sealed class DesktopController
     private static string TitleOf(Fence fence)
     {
         string title = fence.CurrentTab.Title.Length > 0 ? fence.CurrentTab.Title : Loc.DefaultFenceTitle;
-        return title.Length >= ShellProtocol.TitleLength ? title[..(ShellProtocol.TitleLength - 1)] : title;
+        if (title.Length < ShellProtocol.TitleLength) return title;
+        // Never cut a character made of two UTF-16 units (an emoji, for example) in half.
+        int length = ShellProtocol.TitleLength - 1;
+        if (char.IsHighSurrogate(title[length - 1])) length--;
+        return title[..length];
     }
 
     // ---------------------------------------------------------------- keeping the icons in their fences
@@ -640,7 +683,7 @@ internal sealed class DesktopController
         if (_snapshot is null || e.Left != _snapshot.Positions.Count || points.Count != e.Left * 2 || e.Top < 1 || e.Right < 1) return null;
         var positions = ItemIdentity.MatchPositions(_snapshot.Positions.Keys, e.Left, points);
         if (positions is null) return null;
-        return _snapshot with { Positions = positions, CellWidth = Math.Max(40, e.Top), CellHeight = Math.Max(40, e.Right), AlignToGrid = e.Bottom != 0, IconSize = Math.Clamp(e.ScreenX, 16, 512) };
+        return _snapshot with { Positions = positions, CellWidth = Math.Max(40, e.Top), CellHeight = Math.Max(40, e.Right), AlignToGrid = (e.Bottom & 1) != 0, AutoArrange = (e.Bottom & 2) != 0, IconSize = Math.Clamp(e.ScreenX, 16, 512) };
     }
 
     private async Task<DesktopSnapshot?> NativeSnapshot()
@@ -701,6 +744,20 @@ internal sealed class DesktopController
             _snapshot = snapshot;
             FenceGrid grid = Grid(snapshot);
             var present = snapshot.Positions.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (snapshot.AutoArrange)
+            {
+                // Explorer places every icon itself and ignores the positions fences need. Nothing is moved and no icon
+                // changes fences until "Auto arrange icons" is turned off again; repeating moves would only fight Explorer.
+                if (!_autoArrangeShown)
+                {
+                    Log.Write("Explorer arranges the desktop icons automatically; icons are not moved while that is on.");
+                    _tray?.ShowBalloon(Loc.ProblemTitle, Loc.AutoArrangeOn, warning: true);
+                    _autoArrangeShown = true;
+                }
+                if (firstSnapshot || CurrentShellGrid() != _publishedGrid) Publish();
+                return;
+            }
+            _autoArrangeShown = false;
 
             // Only icons the user dragged since the previous reading change fences. Icons Explorer moved by itself go back
             // where they belong, and new files are not in the previous reading, so only the rules decide where they go.
@@ -710,7 +767,17 @@ internal sealed class DesktopController
             _revealedDuringDrag.Clear();
             bool changed = changes.Count > 0;
             if (changed) _history.Record(LayoutJson.Serialize(_layout));
-            LayoutEditor.ApplyMembershipChanges(_layout, changes, present);
+            try
+            {
+                LayoutEditor.ApplyMembershipChanges(_layout, changes, present);
+            }
+            catch (ArgumentException ex)
+            {
+                // The changes are applied all or none. A target that vanished since the reading must not stop the rest of
+                // this reading, which still places every fence's icons.
+                Log.Write("Applying icon drops failed: " + ex.Message);
+                changed = false;
+            }
             int before = _layout.Fences.Sum(fence => fence.Tabs.Sum(tab => tab.Items.Count));
             if (_layout.Settings.AutoCategorizeAppsAndGames)
             {
@@ -721,6 +788,18 @@ internal sealed class DesktopController
                 if (created.Count > 0) Publish();
             }
             LayoutEditor.RegisterItems(_layout, snapshot.Items, DateTime.Now);
+            // Items gone from the desktop for a month are forgotten, so the item lists do not grow without limit. Right after
+            // a start, a sync client or a network desktop may not have brought every item back yet, so nothing is forgotten
+            // during the first hour; before anything is forgotten, the layout is recorded for undo.
+            DateTime now = DateTime.Now;
+            if (now - _startedAt > ForgetSettleTime
+                && _layout.KnownItems.Any(pair => !present.Contains(pair.Key) && now - pair.Value > LayoutEditor.ForgetAfter))
+            {
+                _history.Record(LayoutJson.Serialize(_layout));
+                int forgotten = LayoutEditor.ForgetMissingItems(_layout, present, now);
+                Log.Write($"Forgot {forgotten} items that were not on the desktop for {LayoutEditor.ForgetAfter.TotalDays} days.");
+                changed = true;
+            }
             changed |= _layout.Fences.Sum(fence => fence.Tabs.Sum(tab => tab.Items.Count)) != before;
 
             var targets = new Dictionary<string, (int X, int Y)>(StringComparer.OrdinalIgnoreCase);
@@ -816,7 +895,8 @@ internal sealed class DesktopController
 
     private List<FenceArea> Areas(ISet<string> present) =>
         _layout.Fences
-            .Where(fence => Current.Fences.ContainsKey(fence.Id))
+            // A fence with only folder portal tabs holds no desktop icons, so icons cannot be dropped into it.
+            .Where(fence => Current.Fences.ContainsKey(fence.Id) && fence.Tabs.Any(tab => tab.Kind == TabKind.Items))
             .Select(fence =>
             {
                 FencePlacement placement = Current.Fences[fence.Id];

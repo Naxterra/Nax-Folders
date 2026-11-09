@@ -61,6 +61,27 @@ internal static class LayoutTests
             Check.That(layout.Arrangements["one"].Icons["2b"].X == 7, "loose position must follow the rename");
             Check.That(layout.KnownItems.ContainsKey("2b") && !layout.KnownItems.ContainsKey("2"), "history must follow the rename");
         }));
+        tests.Add(("LayoutTests.cs", "undo_after_rename_keeps_new_name_and_known_items", "Undoing a layout change made before a rename keeps the renamed item in its fence and keeps items seen since then known.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out _);
+            layout.KnownItems["2"] = new DateTime(2026, 1, 1);
+            DesktopLayout restored = LayoutJson.Deserialize(LayoutJson.Serialize(layout));
+            LayoutEditor.RenameItem(layout, "2", "2b");
+            layout.KnownItems["new"] = new DateTime(2026, 2, 1);
+            LayoutEditor.KeepIdentities(restored, layout.KnownItems, [("2", "2b")]);
+            Check.Equal("1,2b,3", restored.Fences.First(fence => fence.Id == a.Id).Tabs[0].Items, "restored fence A");
+            Check.That(restored.KnownItems.ContainsKey("2b") && !restored.KnownItems.ContainsKey("2"), "the old name came back");
+            Check.That(restored.KnownItems.ContainsKey("new"), "an item seen after the undo point would be sorted again as new");
+            // Renaming there and back again ends with the current name.
+            DesktopLayout twice = LayoutJson.Deserialize(LayoutJson.Serialize(restored));
+            LayoutEditor.KeepIdentities(twice, layout.KnownItems, [("2b", "2c"), ("2c", "2b")]);
+            Check.Equal("1,2b,3", twice.Fences.First(fence => fence.Id == a.Id).Tabs[0].Items, "rename chain");
+            // A state from after the rename, where a new file took the old name, keeps both files apart.
+            DesktopLayout later = LayoutJson.Deserialize(LayoutJson.Serialize(restored));
+            later.Fences.First(fence => fence.Id == a.Id).Tabs[0].Items.Add("2");
+            LayoutEditor.KeepIdentities(later, layout.KnownItems, [("2", "2b")]);
+            Check.Equal("1,2b,3,2", later.Fences.First(fence => fence.Id == a.Id).Tabs[0].Items, "the new file with the old name became a second renamed item");
+        }));
         tests.Add(("LayoutTests.cs", "fence_drawn_around_icons_takes_only_loose_ones", "A fence drawn around a selection takes the selected loose icons in order, and icons already in another fence stay there.", () =>
         {
             DesktopLayout layout = TwoFences(out Fence a, out _);

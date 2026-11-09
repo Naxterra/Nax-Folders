@@ -128,6 +128,26 @@ public static class LayoutEditor
     }
 
     /// <summary>
+    /// Undo and redo restore fences and placements, not which files exist or what they are called now. This applies the
+    /// renames made since then again, in order, and keeps every item already seen known, so a restored layout neither
+    /// drops a renamed item from its fence nor sorts known items again as if they were new.
+    /// </summary>
+    public static void KeepIdentities(DesktopLayout restored, IReadOnlyDictionary<string, DateTime> known, IEnumerable<(string OldId, string NewId)> renames)
+    {
+        // A restored state from after a rename already holds the new name, and its old name may belong to a new file by
+        // now. Such a rename is skipped, so it never turns that file into a second copy of the renamed one.
+        foreach (var (oldId, newId) in renames)
+            if (!Mentions(restored, newId)) RenameItem(restored, oldId, newId);
+        foreach (var (id, seen) in known)
+            if (!restored.KnownItems.TryGetValue(id, out DateTime kept) || kept < seen) restored.KnownItems[id] = seen;
+    }
+
+    private static bool Mentions(DesktopLayout layout, string id) =>
+        layout.KnownItems.ContainsKey(id)
+        || layout.Fences.Any(fence => fence.Tabs.Any(tab => tab.Items.Contains(id, StringComparer.OrdinalIgnoreCase)))
+        || layout.Arrangements.Values.Any(arrangement => arrangement.Icons.ContainsKey(id));
+
+    /// <summary>
     /// Stretches every loose icon position to a new grid cell size, measured from the icon area's corner of its
     /// monitor, so a change of the icon size keeps the arrangement instead of making icons overlap. Icons that no longer
     /// fit on their monitor lose their position, so the caller can give them a free cell. Returns those icons.

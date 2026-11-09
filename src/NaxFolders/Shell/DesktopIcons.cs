@@ -8,6 +8,9 @@ namespace NaxFolders.Shell;
 /// <summary>What Explorer shows on the desktop right now.</summary>
 internal sealed record DesktopSnapshot(IReadOnlyDictionary<string, (int X, int Y)> Positions, int CellWidth, int CellHeight, bool AlignToGrid, IReadOnlyList<DesktopItem> Items, int IconSize = 32)
 {
+    /// <summary>Explorer's "Auto arrange icons" is on: it places every icon itself, so fences cannot hold any.</summary>
+    public bool AutoArrange { get; init; }
+
     // Explorer positions the image inside a wider label cell. Its position is not the left edge of that cell.
     public int AnchorInset => Math.Max(0, (CellWidth - IconSize) / 2);
 }
@@ -64,6 +67,8 @@ internal sealed class DesktopIcons
         _indexOf = indexOf;
         // "Align icons to grid" from Explorer's View menu; when it is on, Explorer snaps every icon to its grid.
         bool alignToGrid = view is IFolderView2 view2 && view2.GetCurrentFolderFlags(out uint flags) == 0 && (flags & FWF_SNAPTOGRID) != 0;
+        bool autoArrange = view.GetAutoArrange() == 0; // S_OK when on, S_FALSE when off
+
         int iconSize = 32;
         if (view is IFolderView2 sizedView && sizedView.GetViewModeAndIconSize(out _, out int actualSize) == 0 && actualSize is >= 16 and <= 512) iconSize = actualSize;
         trace += $"COM read {clock.ElapsedMilliseconds}; ";
@@ -72,7 +77,7 @@ internal sealed class DesktopIcons
         // File metadata and shortcut resolution can be slow. They must never hold the desktop paint transaction open.
         foreach (string id in positions.Keys) items.Add(ItemFor(id));
         ReadTrace = trace + $"Metadata {clock.ElapsedMilliseconds}";
-        return new DesktopSnapshot(positions, Math.Max(40, spacing.X), Math.Max(40, spacing.Y), alignToGrid, items, iconSize);
+        return new DesktopSnapshot(positions, Math.Max(40, spacing.X), Math.Max(40, spacing.Y), alignToGrid, items, iconSize) { AutoArrange = autoArrange };
     }
 
     /// <summary>

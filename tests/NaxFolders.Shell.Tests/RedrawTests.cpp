@@ -47,6 +47,8 @@ namespace
         g_drawDepth = 0; g_buffering = false; g_replaying = false; g_currentListMessage = 0; g_itemKeys.clear();
         g_scrollFence = -1; g_wheelFence = -1; g_wheelRemainder = 0;
         g_itemLayoutReusable = false;
+        // Tests run without a controller, so fence moves and scrolls of earlier tests wait for delivery.
+        KillTimer(g_list, NoticeTimer); g_notices.clear();
         g_state.DiagnosticMode = 0;
         KillTimer(g_list, FrameTimer); g_lastFrame = 0; g_forceFrame = false; g_framePending = false;
         KillTimer(g_list, FlushFrameTimer); g_framePosted = false;
@@ -880,6 +882,141 @@ namespace
         fence.RolledUp = 1;
         Require(ScrollbarAt({track.left + 2, track.top + 2}) == -1, "a rolled fence exposes its scrollbar");
     }
+    // Registered message numbers are zero in this executable, because DllMain does not run; a test that needs one
+    // registers it and restores zero afterwards.
+    struct RegisteredMessages
+    {
+        UINT State = g_stateMessage, Detach = g_detachMessage;
+        RegisteredMessages() { g_stateMessage = RegisterWindowMessageW(StateChangedMessage); g_detachMessage = RegisterWindowMessageW(DetachMessage); }
+        ~RegisteredMessages() { g_stateMessage = State; g_detachMessage = Detach; }
+    };
+    void DetachWaitsForShellCalls()
+    {
+        Reset(); RegisteredMessages messages;
+        g_detachPending = false;
+        {
+            ShellCall call;
+            ListProc(g_list, g_detachMessage, 0, 0, SubclassId, 0);
+            Require(g_detachPending, "a detach inside a pumping shell call ran at once");
+            ListProc(g_list, WM_TIMER, DetachTimer, 0, SubclassId, 0);
+            Require(g_detachPending, "the detach timer ran while the shell call was still active");
+        }
+        g_detachPending = false; g_renderBusy = true;
+        ListProc(g_list, g_detachMessage, 0, 0, SubclassId, 0);
+        Require(g_detachPending, "a detach during icon surface preparation ran at once");
+        g_renderBusy = false;
+        ListProc(g_list, WM_TIMER, DetachTimer, 0, SubclassId, 0);
+        Require(!g_detachPending, "the deferred detach did not run once the paint had finished");
+        ListProc(g_list, g_detachMessage, 0, 0, SubclassId, 0);
+        Require(!g_detachPending, "an idle detach was deferred");
+        KillTimer(g_list, DetachTimer);
+    }
+    void DelayedNoticeIsResent()
+    {
+        Reset(); RegisteredMessages messages; contextEvents.clear();
+        auto previousWindow = g_state.ControllerWindow; auto previousSequence = g_state.Sequence;
+        g_state.ControllerWindow = 0; g_state.Sequence = 41;
+        Notify(EventKind::FenceRectChanged, 0, RECT{10, 20, 110, 120});
+        Require(g_notices.size() == 1, "an undelivered fence move was dropped");
+        Notify(EventKind::FenceRectChanged, 0, RECT{30, 40, 130, 140});
+        Require(g_notices.size() == 1 && g_notices[0].Rect.left == 30, "a newer move of the same fence did not replace the older one");
+        g_stateDeferred = false;
+        ListProc(g_list, g_stateMessage, 0, 0, SubclassId, 0);
+        Require(g_stateDeferred, "a publication was applied while a fence move had not reached the controller");
+        HWND receiver = CreateWindowExW(0, L"STATIC", L"Notice test receiver", 0, 0, 0, 0, 0, nullptr, nullptr, g_instance, nullptr);
+        Require(receiver != nullptr, "notice receiver failed");
+        SetWindowSubclass(receiver, ReceiveContextEvent, 0x4245, 0);
+        g_state.ControllerWindow = reinterpret_cast<long long>(receiver);
+        g_state.Sequence = 42;
+        RetryNotices();
+        Require(contextEvents.size() == 1 && contextEvents[0].Kind == static_cast<int>(EventKind::FenceRectChanged) && contextEvents[0].Left == 30,
+            "the delayed fence move was not delivered once");
+        Require(contextEvents[0].ScreenX == 41, "the delayed move lost the publication its fence index refers to");
+        Require(g_notices.empty() && !g_stateDeferred, "the held publication was not released after delivery");
+        DestroyWindow(receiver);
+        g_state.ControllerWindow = 0;
+        Notify(EventKind::ScrollChanged, 0, RECT{2, 0, 0, 0});
+        RetryNotices();
+        Require(g_notices.size() == 1, "a notice was given up before its five seconds");
+        g_notices[0].Since -= NoticeLifetime;
+        RetryNotices();
+        Require(g_notices.empty(), "an unresponsive controller kept a notice pending forever");
+        for (int fence = 0; fence <= static_cast<int>(MaxNotices); fence++) Notify(EventKind::FenceRectChanged, fence % MaxFences, RECT{fence, 0, 0, 0});
+        for (int fence = 0; fence < MaxFences; fence++) Notify(EventKind::ScrollChanged, fence, RECT{fence, 0, 0, 0});
+        Notify(EventKind::ScrollChanged, 0, RECT{999, 0, 0, 0});
+        Require(g_notices.size() <= MaxNotices && g_notices.back().Rect.left == 999, "a full queue dropped the newest report");
+        g_notices.clear();
+        KillTimer(g_list, NoticeTimer); g_stateDeferred = false;
+        g_state.ControllerWindow = previousWindow; g_state.Sequence = previousSequence;
+    }
+    void ParkedSelectionIsNotDragged()
+    {
+        Reset();
+        LVITEMW item = {}; wchar_t title[] = L"Parked icon"; item.mask = LVIF_TEXT; item.pszText = title; item.iItem = 1;
+        int parked = static_cast<int>(SendMessageW(g_list, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&item)));
+        Require(parked > 0, "second test item failed");
+        POINT visible = {100, 100}, offscreen = {-30000, 85};
+        SendMessageW(g_list, LVM_SETITEMPOSITION32, 0, reinterpret_cast<LPARAM>(&visible));
+        SendMessageW(g_list, LVM_SETITEMPOSITION32, parked, reinterpret_cast<LPARAM>(&offscreen));
+        LVITEMW select = {}; select.stateMask = LVIS_SELECTED; select.state = LVIS_SELECTED;
+        SendMessageW(g_list, LVM_SETITEMSTATE, static_cast<WPARAM>(-1), reinterpret_cast<LPARAM>(&select));
+        std::vector<POINT> positions;
+        Require(SelectedPositions(positions), "the selection was reported as cut short");
+        Require(positions.size() == 1 && positions[0].x == visible.x && positions[0].y == visible.y, "a parked icon of a scrolled fence was reported as dragged");
+        select.state = 0;
+        SendMessageW(g_list, LVM_SETITEMSTATE, static_cast<WPARAM>(-1), reinterpret_cast<LPARAM>(&select));
+        SendMessageW(g_list, LVM_DELETEITEM, parked, 0);
+    }
+    void FreeCellsSkipOccupiedIcons()
+    {
+        // Four cells per row at x = 22, 98, 174 and 250. The second icon sits between the last two and covers both.
+        RECT area = {0, 0, 4 * 76, 2 * 85 + 2};
+        std::vector<POINT> occupied = {{22, 2}, {22 + 2 * 76 + 10, 2}};
+        auto cells = FreeCells(occupied, 3, area, 0, 2, 76, 85, 22);
+        Require(cells.size() == 3, "not every parked icon got a place");
+        Require(cells[0].x == 98 && cells[0].y == 2, "the first free cell was not next to the occupied one");
+        Require(cells[1].x == 22 && cells[1].y == 87, "a cell partly covered by an icon was used");
+        Require(cells[2].x == 98 && cells[2].y == 87, "the second row was not filled from the left");
+        auto full = FreeCells(occupied, 8, RECT{0, 0, 76, 87}, 0, 2, 76, 85, 22);
+        Require(full.size() == 8 && std::all_of(full.begin(), full.end(), [](POINT p) { return p.x == 22 && p.y == 2; }),
+            "icons on a full desktop stayed off-screen instead of sharing the first cell");
+        std::vector<POINT> many;
+        for (int i = 0; i < 5000; i++) many.push_back({22 + (i % 40) * 76, 2 + (i / 40) * 85});
+        LONGLONG start = Ticks();
+        auto spread = FreeCells(many, 5000, RECT{0, 0, 80 * 76, 260 * 85}, 0, 2, 76, 85, 22);
+        Require(spread.size() == 5000 && Microseconds(Ticks() - start) < 500000, "placing five thousand icons was not linear");
+    }
+    void HostileStateIsNormalized()
+    {
+        auto state = std::make_unique<SharedState>();
+        state->Count = 999; state->OwnerCount = -4; state->HeaderHeight = 96; state->FontHeight = 45;
+        state->CellWidth = 100000; state->CellHeight = 85; state->AlignToGrid = 1; state->GridOriginX = 1 << 30;
+        state->Fences[0] = {}; state->Fences[0].Left = -2000000000; state->Fences[0].Right = -2100000000; state->Fences[0].Bottom = 2000000000;
+        NormalizeState(*state);
+        Require(state->Count == MaxFences && state->OwnerCount == 0, "fence or owner counts were not bounded");
+        Require(state->HeaderHeight == 96 && state->FontHeight == 45, "a 300 percent title bar was clamped below the controller's size");
+        Require(state->AlignToGrid == 0 && state->CellWidth == 0 && state->GridOriginX == 0, "an oversized cell kept its values");
+        Require(state->Fences[0].Left == -MaxCoordinate && state->Fences[0].Right >= state->Fences[0].Left && state->Fences[0].Bottom == MaxCoordinate,
+            "fence coordinates were not bounded");
+        state->HeaderHeight = 4000; NormalizeState(*state);
+        Require(state->HeaderHeight == MaxHeaderHeight, "an oversized title bar was accepted");
+        auto copy = std::make_unique<SharedState>();
+        state->Sequence = 0;
+        Require(!CopyPublishedState(state.get(), *copy), "a publication being written was taken");
+        state->Sequence = 7;
+        Require(CopyPublishedState(state.get(), *copy) && copy->Sequence == 7, "a complete publication was refused");
+    }
+    void QuickHideRecoversWithoutController()
+    {
+        Reset();
+        auto previousWindow = g_state.ControllerWindow;
+        g_state.ControllerWindow = 0; g_state.HiddenAll = 1; g_state.Count = 0;
+        POINT blank = {590, 290};
+        Require(!ItemAt(blank), "the test point lies on an icon");
+        ListProc(g_list, WM_LBUTTONDBLCLK, 0, MAKELPARAM(blank.x, blank.y), SubclassId, 0);
+        Require(g_state.HiddenAll == 0, "hidden icons stayed hidden although the controller did not answer");
+        g_state.ControllerWindow = previousWindow; g_state.Count = 1;
+    }
 }
 int main()
 {
@@ -946,6 +1083,12 @@ int main()
     run("stationary_title_click_does_not_repaint_desktop", "A press/release without movement preserves the target and does not start a repaint or preview handoff.", StationaryTitleClickDoesNotPaint);
     run("empty_fence_body_opens_app_menu_and_icons_keep_shell_menu", "Title/body and direct context requests route once with screen coordinates; icons, loose space and hidden/rolled bodies remain shell-owned, and foreground fences win overlaps.", FenceBodyContextMenu);
     run("native_frames_keep_complete_cells_and_equal_margins", "Native sizing matches managed Apps dimensions, stays idempotent and reserves a scrollbar gutter at the bottom-right monitor corner.", FrameCellMargins);
+    run("detach_waits_for_pumping_shell_calls_and_paints", "A detach that arrives inside a shell call or icon surface preparation runs only after it returned, and an idle detach runs at once.", DetachWaitsForShellCalls);
+    run("delayed_fence_move_is_resent_and_holds_publications", "A fence move the controller did not take is sent again with its publication number, holds back newer publications meanwhile, and is given up after about five seconds.", DelayedNoticeIsResent);
+    run("parked_icons_of_scrolled_fences_are_not_reported_as_dragged", "A selection that includes an icon parked off-screen reports only the visible icon as dragged.", ParkedSelectionIsNotDragged);
+    run("parked_icons_return_to_free_cells_in_linear_time", "Icons brought back on screen skip occupied and partly covered cells, share the first cell on a full desktop, and five thousand of them are placed quickly.", FreeCellsSkipOccupiedIcons);
+    run("hostile_or_half_written_state_is_bounded_or_refused", "Out-of-range counts, cells and coordinates are clamped, a 300 percent title bar is kept, and a publication being written is not taken.", HostileStateIsNormalized);
+    run("quick_hide_recovers_when_the_controller_does_not_answer", "A desktop double-click shows hidden icons again when the controller does not respond.", QuickHideRecoversWithoutController);
     KillTimer(g_list, HoverTimer);
     RemoveWindowSubclass(g_list, ListProc, SubclassId);
     RemoveWindowSubclass(g_defView, DefViewProc, SubclassId); DestroyWindow(g_defView); g_icons.Reset(); ImageList_Destroy(images);

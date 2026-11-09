@@ -155,6 +155,16 @@ internal static class FenceGridTests
             Check.That(changes.Any(c => c.ItemId == "a" && c.FenceId is null), "a left");
             Check.That(changes.Any(c => c.ItemId == "b" && c.FenceId == second), "b moved to the second fence");
         }));
+        tests.Add(("FenceGridTests.cs", "select_all_drag_keeps_hidden_rows_of_scrolled_fences", "After Ctrl+A and a drag, icons parked off-screen for a scrolled fence stay members, while the visible icon the user dragged out still leaves.", () =>
+        {
+            var id = Guid.NewGuid();
+            FenceArea[] fences = [new(id, Guid.NewGuid(), new PixelRect(100, 100, 416, 400), false, ["seen", "hidden1", "hidden2"])];
+            var before = new Dictionary<string, (int X, int Y)> { ["seen"] = (108, 134), ["hidden1"] = (-29967, 59), ["hidden2"] = (-29967, 134) };
+            // Explorer moved the whole selection by the same offset.
+            var positions = new Dictionary<string, (int X, int Y)> { ["seen"] = (1508, 834), ["hidden1"] = (-28567, 759), ["hidden2"] = (-28567, 834) };
+            IReadOnlyList<MembershipChange> changes = FenceMembership.Compare(fences, positions, before, Dragged("seen", "hidden1", "hidden2"), Grid);
+            Check.That(changes.Count == 1 && changes[0].ItemId == "seen" && changes[0].FenceId is null, "parked icons left their fence along with the drag");
+        }));
         tests.Add(("FenceGridTests.cs", "rolled_up_fence_keeps_its_hidden_icons", "Icons of a rolled-up fence stay members, and icons dropped where its hidden body lies do not join it.", () =>
         {
             var id = Guid.NewGuid();

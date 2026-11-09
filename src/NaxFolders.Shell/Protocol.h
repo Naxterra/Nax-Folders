@@ -6,8 +6,16 @@
 namespace nax
 {
     constexpr unsigned int StateMagic = 0x4E414653; // "NAFS"
-    constexpr unsigned int StateVersion = 8;
+    // Version 9: Sequence is zero while Nax-Folders writes a publication.
+    constexpr unsigned int StateVersion = 9;
     constexpr int MaxOwners = 4096;
+    // Both sides clamp the title bar and title font to these limits, so they snap fences to the same lines at any scale.
+    constexpr int MinHeaderHeight = 16;
+    constexpr int MaxHeaderHeight = 160;
+    constexpr int MinFontHeight = 10;
+    constexpr int MaxFontHeight = 96;
+    // Fence coordinates outside this range in list pixels are refused.
+    constexpr int MaxCoordinate = 65536;
     constexpr int MaxFences = 64;
     constexpr int TitleLength = 64;
     constexpr const wchar_t* StateMappingName = L"Local\\Naxterra.NaxFolders.Shell.State";

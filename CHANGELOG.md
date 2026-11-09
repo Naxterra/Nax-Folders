@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.8
+
+- The Explorer module no longer detaches in the middle of a shell call or a paint that processes other messages. A detach that arrives then waits until the call has returned, which removes two ways Explorer could crash when Nax-Folders exits.
+- Pressing Ctrl+A and dragging no longer pulls the hidden rows of scrolled fences out onto the desktop.
+- A fence move or scroll that Nax-Folders could not take at once is sent again, and the fence no longer jumps back to its old place.
+- The module attaches again after Explorer recreates its desktop list. The warning about a failed attachment appears once instead of every few seconds.
+- A module copy cut short by a crash or a full disk is replaced instead of blocking every later start. Uninstalling removes the module copies, and a copy that Explorer still has loaded goes at the next sign-in.
+- Nax-Folders warns when Explorer's "Auto arrange icons" is on and stops moving icons while it is.
+- Icons brought back from hidden rows take free cells quickly, also on desktops with many icons.
+- Fences no longer jump after a drop at display scales above 250 percent.
+- Undo after a desktop rename keeps the renamed item in its fence, and items seen since then are not sorted again.
+- The drag preview stays directly above the desktop, below application windows.
+- Explorer uses less memory while fences are drawn, the shared fence state is never read half-written, and out-of-range values in it are refused.
+- A desktop double-click shows hidden icons again even when Nax-Folders does not respond.
+- The installer accepts only x64 Windows, and Nax-Folders refuses to start as administrator, where Windows would block Explorer's messages to it.
+- Fence titles are never cut in the middle of an emoji, items gone from the desktop for a month are forgotten, and a start without any reported monitor uses the primary one.
+
 ## 0.1.7
 
 - Fences fit whole icon cells with equal margins at both monitor edges, and fences that scroll keep a separate gutter for the scrollbar.

@@ -134,6 +134,9 @@ public static class FenceMembership
         foreach (var (id, position) in itemPositions.OrderBy(pair => pair.Value.Y).ThenBy(pair => pair.Value.X).ThenBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase))
         {
             if (!draggedItems.Contains(id) || !previousPositions.TryGetValue(id, out var previous) || previous == position) continue;
+            // An icon of a row its fence scrolled out of view lies parked off-screen. It moves only along with a selection
+            // that included it (Ctrl+A); the user never dragged it on purpose, so it stays in its fence.
+            if (FenceViewport.IsParked(previous)) continue;
             int x = position.X - grid.AnchorInset + grid.CellWidth / 2, y = position.Y + grid.CellHeight / 2;
             FenceArea? target = null;
             for (int index = fences.Count - 1; index >= 0; index--)

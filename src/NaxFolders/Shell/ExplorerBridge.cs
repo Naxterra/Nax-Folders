@@ -62,14 +62,15 @@ internal sealed class ExplorerBridge : IDisposable
         };
     }
 
-    /// <summary>Writes the fences for the module and tells it to repaint.</summary>
-    public void Publish(int headerHeight, int fontHeight, bool hiddenAll, IReadOnlyList<SharedFence> fences, ShellGrid? grid, int presentationOpacity = 255, bool diagnosticMode = false, IReadOnlyList<SharedOwner>? owners = null)
+    /// <summary>Writes the fences for the module and tells it to repaint. Returns the publication's sequence number.</summary>
+    public uint Publish(int headerHeight, int fontHeight, bool hiddenAll, IReadOnlyList<SharedFence> fences, ShellGrid? grid, int presentationOpacity = 255, bool diagnosticMode = false, IReadOnlyList<SharedOwner>? owners = null)
     {
         var state = new SharedState
         {
             Magic = ShellProtocol.StateMagic,
             Version = ShellProtocol.StateVersion,
-            Sequence = ++_sequence,
+            // Zero marks a publication that is being written, so the number never wraps to it.
+            Sequence = _sequence = _sequence == uint.MaxValue ? 1 : _sequence + 1,
             ControllerProcessId = (uint)Environment.ProcessId,
             ControllerWindow = (long)_controllerWindow,
             HiddenAll = hiddenAll ? 1 : 0,
@@ -102,10 +103,18 @@ internal sealed class ExplorerBridge : IDisposable
         {
             Marshal.FreeHGlobal(buffer);
         }
+        // The module copies the state only when Sequence is the same, and not zero, before and after copying. Writing zero
+        // first and the real number last keeps it from taking a half-written publication.
+        BitConverter.TryWriteBytes(bytes.AsSpan(ShellProtocol.SequenceOffset), 0u);
+        _view.Write(ShellProtocol.SequenceOffset, 0u);
+        Thread.MemoryBarrier();
         _view.WriteArray(0, bytes, 0, bytes.Length);
+        Thread.MemoryBarrier();
+        _view.Write(ShellProtocol.SequenceOffset, state.Sequence);
         _view.Flush();
         IntPtr list = ExplorerWindows.FindIconList();
         if (list != IntPtr.Zero && IsAttached) Win32.PostMessage(list, (int)_stateMessage, IntPtr.Zero, IntPtr.Zero);
+        return state.Sequence;
     }
 
     /// <summary>
@@ -151,9 +160,17 @@ internal sealed class ExplorerBridge : IDisposable
     {
         string folder = Path.Combine(Log.DataFolder, "shell");
         Directory.CreateDirectory(folder);
-        string hash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(modulePath)))[..16];
+        string hash = HashOf(modulePath);
         string copy = Path.Combine(folder, $"NaxFolders.Shell-{hash}.dll");
-        if (!File.Exists(copy)) File.Copy(modulePath, copy);
+        // A copy cut short by a crash or a full disk would fail to load on every start. An existing copy is used only when
+        // its content matches, and a new one is written under a temporary name and renamed once complete. A damaged copy
+        // never loaded into Explorer, so nothing holds it open.
+        if (!File.Exists(copy) || HashOf(copy) != hash)
+        {
+            string temporary = copy + ".tmp";
+            File.Copy(modulePath, temporary, overwrite: true);
+            File.Move(temporary, copy, overwrite: true);
+        }
         foreach (string old in Directory.GetFiles(folder, "NaxFolders.Shell-*.dll"))
         {
             if (string.Equals(old, copy, StringComparison.OrdinalIgnoreCase)) continue;
@@ -168,6 +185,8 @@ internal sealed class ExplorerBridge : IDisposable
         }
         return copy;
     }
+
+    private static string HashOf(string path) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)))[..16];
 
     /// <summary>Asks the module to give every icon back and stop. Safe to call when it is not attached.</summary>
     public void Detach()

@@ -39,6 +39,9 @@ namespace
     constexpr UINT_PTR FrameTimer = 0x4E414B;
     constexpr UINT_PTR FlushFrameTimer = 0x4E414C;
     constexpr UINT_PTR PreviewRetireTimer = 0x4E414D;
+    constexpr UINT_PTR NoticeTimer = 0x4E414E;
+    constexpr UINT_PTR DetachTimer = 0x4E414F;
+    constexpr UINT_PTR ControllerTimer = 0x4E4150;
     constexpr int EdgeSize = 6;
     constexpr int CornerSize = 14;
     constexpr int MinWidth = 120;
@@ -51,7 +54,15 @@ namespace
     HWND g_defView;
     bool g_attached;
     bool g_attaching;
+    // The controller that asked the module to detach. Only that controller is refused; a new one may attach again.
     DWORD g_detachedForController;
+    long long g_detachedForWindow;
+    // Shell calls on the desktop's folder view can pump messages. A detach that arrives meanwhile waits until they return,
+    // so no caller continues with a released view or a freed icon surface.
+    int g_shellCallDepth;
+    bool g_detachPending;
+    bool g_detached;
+    struct ShellCall { ShellCall() { g_shellCallDepth++; } ~ShellCall() { g_shellCallDepth--; } };
     UINT g_stateMessage;
     UINT g_detachMessage;
     UINT g_dragMessage;
@@ -141,11 +152,13 @@ namespace
     UINT FlushFrameMessage() { static UINT message = RegisterWindowMessageW(L"Naxterra.NaxFolders.Shell.FlushFrame"); return message; }
     void QueueFrame()
     {
-        if (g_framePosted) return;
+        // After a detach the subclass is gone; a timer armed now would leave g_framePosted set for the next attachment.
+        if (g_framePosted || g_detached) return;
         g_framePosted = true;
         if (!PostMessageW(g_list, FlushFrameMessage(), 0, 0)) g_framePosted = false;
         else SetTimer(g_list, FlushFrameTimer, 300, nullptr);
     }
+    bool DetachMustWait() { return g_shellCallDepth > 0 || g_renderBusy; }
     bool StartPaintBatch(bool positions = false);
     void FinishPaintBatch();
     void EndPaintBatch();
@@ -217,6 +230,48 @@ namespace
         if (HWND target = Controller()) PostMessageW(target, g_dragMessage, what, tagged);
     }
 
+    // Fence moves and scroll positions that Nax-Folders did not take in time. They are sent again, and newer fence states
+    // from Nax-Folders wait until it has them, so a slow moment in Nax-Folders does not put a moved fence back. ScreenX
+    // carries the sequence of the publication the fence index refers to.
+    struct Notice { EventKind Kind; int Fence; RECT Rect; unsigned int Sequence; ULONGLONG Since; };
+    std::vector<Notice> g_notices;
+    int g_noticeTries;
+    constexpr ULONGLONG NoticeLifetime = 5000;
+    constexpr size_t MaxNotices = 2 * MaxFences;
+
+    void Notify(EventKind kind, int fence, const RECT& rect)
+    {
+        unsigned int sequence = g_state.Sequence;
+        if (g_notices.empty() && SendEvent(kind, fence, rect, POINT{ static_cast<LONG>(sequence), 0 })) return;
+        // A newer report about the same fence replaces the older one. A full queue gives up its oldest report rather than
+        // this new one.
+        std::erase_if(g_notices, [&](const Notice& notice) { return notice.Kind == kind && notice.Fence == fence; });
+        if (g_notices.size() >= MaxNotices) g_notices.erase(g_notices.begin());
+        g_notices.push_back({ kind, fence, rect, sequence, GetTickCount64() });
+        if (g_notices.size() == 1) { g_noticeTries = 0; SetTimer(g_list, NoticeTimer, 100, nullptr); }
+    }
+
+    void RetryNotices()
+    {
+        while (!g_notices.empty())
+        {
+            Notice& next = g_notices.front();
+            // A retry waits at most 20 ms, so a busy controller costs Explorer's desktop thread little. A report is given up
+            // after about five seconds; the controller then gets the next publication.
+            if (!SendEvent(next.Kind, next.Fence, next.Rect, POINT{ static_cast<LONG>(next.Sequence), 0 }, {}, 20)
+                && GetTickCount64() - next.Since < NoticeLifetime)
+            {
+                // 100, 200, 400 and then 800 ms between tries.
+                g_noticeTries++;
+                SetTimer(g_list, NoticeTimer, 100u << (std::min)(g_noticeTries, 3), nullptr);
+                return;
+            }
+            g_notices.erase(g_notices.begin());
+        }
+        KillTimer(g_list, NoticeTimer);
+        if (g_stateDeferred) { g_stateDeferred = false; PostMessageW(g_list, g_stateMessage, 0, 0); }
+    }
+
     // The positions of the selected icons, which are the dragged ones during and right after a drag. Returns false when
     // there were more than fit in one message.
     bool SelectedPositions(std::vector<POINT>& positions)
@@ -224,11 +279,74 @@ namespace
         positions.clear();
         for (int index = -1; (index = static_cast<int>(SendMessageW(g_list, LVM_GETNEXTITEM, index, LVNI_SELECTED))) >= 0;)
         {
-            if (positions.size() >= MaxDraggedPoints) return false;
             POINT position = {};
-            if (SendMessageW(g_list, LVM_GETITEMPOSITION, index, reinterpret_cast<LPARAM>(&position))) positions.push_back(position);
+            if (!SendMessageW(g_list, LVM_GETITEMPOSITION, index, reinterpret_cast<LPARAM>(&position))) continue;
+            // Icons of rows a fence scrolled out of view are parked off-screen. A Ctrl+A selection includes them, but the
+            // user cannot have meant to drag them, so they never count as dragged.
+            if (IsParkedPosition(position)) continue;
+            if (positions.size() >= MaxDraggedPoints) return false;
+            positions.push_back(position);
         }
         return true;
+    }
+
+    // Shared memory can be written by any program of the session; values that could stall the desktop are refused.
+    void NormalizeState(SharedState& state)
+    {
+        state.Count = (std::clamp)(state.Count, 0, MaxFences);
+        state.OwnerCount = (std::clamp)(state.OwnerCount, 0, MaxOwners);
+        state.HeaderHeight = (std::clamp)(state.HeaderHeight, MinHeaderHeight, MaxHeaderHeight);
+        state.FontHeight = (std::clamp)(state.FontHeight, MinFontHeight, MaxFontHeight);
+        if (state.CellWidth < 16 || state.CellHeight < 16 || state.CellWidth > 512 || state.CellHeight > 512)
+        {
+            // Unknown cells disable grid alignment and scrolling; every user of the cells checks for at least 16 pixels.
+            state.AlignToGrid = 0;
+            state.CellWidth = 0; state.CellHeight = 0;
+            state.GridOriginX = 0; state.GridOriginY = 0;
+        }
+        else
+        {
+            state.GridOriginX = ((state.GridOriginX % state.CellWidth) + state.CellWidth) % state.CellWidth;
+            state.GridOriginY = ((state.GridOriginY % state.CellHeight) + state.CellHeight) % state.CellHeight;
+        }
+        state.Padding = (std::clamp)(state.Padding, 0, 32);
+        state.PresentationOpacity = (std::clamp)(state.PresentationOpacity, 0, 255);
+        state.AnchorInset = (std::clamp)(state.AnchorInset, 0, 256);
+        auto coordinate = [](int& value) { value = (std::clamp)(value, -MaxCoordinate, MaxCoordinate); };
+        for (int i = 0; i < state.Count; i++)
+        {
+            auto& fence = state.Fences[i];
+            fence.Title[TitleLength - 1] = 0;
+            coordinate(fence.Left); coordinate(fence.Top); coordinate(fence.Right); coordinate(fence.Bottom);
+            coordinate(fence.SlotLeft); coordinate(fence.SlotTop);
+            fence.Right = (std::max)(fence.Right, fence.Left);
+            fence.Bottom = (std::max)(fence.Bottom, fence.Top);
+            fence.Columns = (std::clamp)(fence.Columns, 1, 4096);
+            fence.VisibleRows = (std::clamp)(fence.VisibleRows, 1, 4096);
+            fence.ItemCount = (std::clamp)(fence.ItemCount, 0, 4096);
+            fence.ScrollRow = (std::clamp)(fence.ScrollRow, 0, MaximumScrollRow(fence));
+        }
+        for (int i = 0; i < state.OwnerCount; i++)
+            if (state.Owners[i].Fence < 0 || state.Owners[i].Fence >= state.Count) state.Owners[i].Fence = -1;
+    }
+
+    // Nax-Folders sets Sequence to zero while it writes and to the new number afterwards. A copy is taken only when the
+    // number is the same, and not zero, before and after copying, so a publication is never read half-written.
+    bool CopyPublishedState(const SharedState* view, SharedState& copy)
+    {
+        for (int attempt = 0; attempt < 8; attempt++)
+        {
+            unsigned int before = *reinterpret_cast<const volatile unsigned int*>(&view->Sequence);
+            MemoryBarrier();
+            if (before != 0)
+            {
+                memcpy(&copy, view, sizeof(SharedState));
+                MemoryBarrier();
+                if (*reinterpret_cast<const volatile unsigned int*>(&view->Sequence) == before) return true;
+            }
+            YieldProcessor();
+        }
+        return false;
     }
 
     bool ReadState()
@@ -238,35 +356,11 @@ namespace
         bool ok = false;
         if (auto view = static_cast<const SharedState*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(SharedState))))
         {
-            if (view->Magic == StateMagic && view->Version == StateVersion)
+            auto copy = std::make_unique<SharedState>();
+            if (CopyPublishedState(view, *copy) && copy->Magic == StateMagic && copy->Version == StateVersion)
             {
-                g_state = *view;
-                g_state.Count = max(0, min(g_state.Count, MaxFences));
-                g_state.OwnerCount = max(0, min(g_state.OwnerCount, MaxOwners));
-                g_state.HeaderHeight = max(16, min(g_state.HeaderHeight, 80));
-                // Shared memory can be written by any program of the session; values that could stall the desktop are refused.
-                if (g_state.CellWidth < 16 || g_state.CellHeight < 16 || g_state.CellWidth > 512 || g_state.CellHeight > 512)
-                {
-                    g_state.AlignToGrid = 0;
-                }
-                else
-                {
-                    g_state.GridOriginX = ((g_state.GridOriginX % g_state.CellWidth) + g_state.CellWidth) % g_state.CellWidth;
-                    g_state.GridOriginY = ((g_state.GridOriginY % g_state.CellHeight) + g_state.CellHeight) % g_state.CellHeight;
-                }
-                g_state.Padding = max(0, min(g_state.Padding, 32));
-                g_state.PresentationOpacity = max(0, min(g_state.PresentationOpacity, 255));
-                g_state.AnchorInset = max(0, min(g_state.AnchorInset, 256));
-                g_state.FontHeight = max(10, min(g_state.FontHeight, 48));
-                for (int i = 0; i < g_state.Count; i++)
-                {
-                    auto& fence = g_state.Fences[i];
-                    fence.Title[TitleLength - 1] = 0;
-                    fence.Columns = (std::clamp)(fence.Columns, 1, 4096);
-                    fence.VisibleRows = (std::clamp)(fence.VisibleRows, 1, 4096);
-                    fence.ItemCount = (std::clamp)(fence.ItemCount, 0, 4096);
-                    fence.ScrollRow = (std::clamp)(fence.ScrollRow, 0, MaximumScrollRow(fence));
-                }
+                NormalizeState(*copy);
+                g_state = *copy;
                 ok = true;
             }
             UnmapViewOfFile(view);
@@ -667,7 +761,7 @@ namespace
         return fence >= 0 && SendEvent(EventKind::HeaderMenu, fence, FullRect(g_state.Fences[fence]), ToScreen(point));
     }
 
-    void Detach();
+    void Detach(bool requested);
     IFolderView* DesktopFolderView();
 
     std::string ItemIdentity(int index, IFolderView* view)
@@ -892,14 +986,14 @@ namespace
                 RECT number = { sequence, static_cast<LONG>(g_instanceId), 0, 0 };
                 std::vector<POINT> positions;
                 bool complete = SelectedPositions(positions);
-                if (!SendEvent(EventKind::DragStarted, complete ? 0 : 1, number, POINT{}, positions, 1000)) PostDrag(DragBegan, sequence);
+                if (!SendEvent(EventKind::DragStarted, complete ? 0 : 1, number, POINT{}, positions, 500)) PostDrag(DragBegan, sequence);
                 g_iconDragging = true;
                 LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
                 g_iconDragging = false;
                 g_itemLayoutReusable = false;
                 QueueFrame();
                 complete = SelectedPositions(positions);
-                if (g_attached && !SendEvent(EventKind::IconsDragged, complete ? 0 : 1, number, POINT{}, positions, 1000)) PostDrag(DragEnded, sequence);
+                if (g_attached && !SendEvent(EventKind::IconsDragged, complete ? 0 : 1, number, POINT{}, positions, 500)) PostDrag(DragEnded, sequence);
                 return result;
             }
         }
@@ -994,7 +1088,17 @@ namespace
         DeleteObject(bitmap);
         ReleaseDC(nullptr, screen);
         g_ghostSize = size;
+        bool wasVisible = IsWindowVisible(g_ghost) != FALSE;
         ShowWindow(g_ghost, SW_SHOWNOACTIVATE);
+        if (!wasVisible)
+        {
+            // A newly shown popup goes above every normal window. The preview belongs directly above the desktop, so it
+            // never covers an application window that overlaps the fence.
+            HWND desktop = GetAncestor(g_list, GA_ROOT);
+            HWND above = desktop ? GetWindow(desktop, GW_HWNDPREV) : nullptr;
+            if (above && above != g_ghost)
+                SetWindowPos(g_ghost, above, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
     }
 
     void ShowGhost(const RECT& client)
@@ -1078,6 +1182,7 @@ namespace
         body.top = min(body.bottom, body.top + g_state.HeaderHeight);
         IFolderView* view = DesktopFolderView();
         if (!view) return;
+        ShellCall call;
         bool batch = StartPaintBatch(true);
         struct Finish { bool Active; ~Finish() { if (Active) EndPaintBatch(); } } finish{batch};
         std::vector<PITEMID_CHILD> items;
@@ -1153,21 +1258,25 @@ namespace
 
     bool SendPositionsSnapshot(int request = -1)
     {
-        if (!g_folderView) return false;
+        // A local reference: these calls can pump messages, and a detach meanwhile releases the global view.
+        IFolderView* folderView = DesktopFolderView();
+        if (!folderView) return false;
+        struct Release { IFolderView* View; ~Release() { View->Release(); } } release{folderView};
+        ShellCall call;
         bool batch = StartPaintBatch();
         struct Finish { bool Active; ~Finish() { if (Active) EndPaintBatch(); } } finish{batch};
         int count = 0;
-        if (FAILED(g_folderView->ItemCount(SVGIO_ALLVIEW, &count)) || count < 0 || count > MaxDraggedPoints / 2) return false;
+        if (FAILED(folderView->ItemCount(SVGIO_ALLVIEW, &count)) || count < 0 || count > MaxDraggedPoints / 2) return false;
         POINT spacing = {};
-        if (FAILED(g_folderView->GetSpacing(&spacing))) return false;
+        if (FAILED(folderView->GetSpacing(&spacing))) return false;
         std::vector<POINT> points;
         for (int index = 0; index < count; index++)
         {
             PITEMID_CHILD item = nullptr;
-            if (FAILED(g_folderView->Item(index, &item)) || !item) return false;
+            if (FAILED(folderView->Item(index, &item)) || !item) return false;
             PWSTR name = nullptr; POINT position = {};
             HRESULT named = SHGetNameFromIDList(item, SIGDN_DESKTOPABSOLUTEPARSING, &name);
-            HRESULT located = g_folderView->GetItemPosition(item, &position);
+            HRESULT located = folderView->GetItemPosition(item, &position);
             CoTaskMemFree(item);
             if (FAILED(named) || !name || FAILED(located)) { CoTaskMemFree(name); return false; }
             unsigned long long key = IdentityKey(name); CoTaskMemFree(name);
@@ -1176,12 +1285,14 @@ namespace
         }
         DWORD flags = 0; int iconSize = 32;
         IFolderView2* view = nullptr;
-        if (SUCCEEDED(g_folderView->QueryInterface(IID_PPV_ARGS(&view))))
+        if (SUCCEEDED(folderView->QueryInterface(IID_PPV_ARGS(&view))))
         {
             FOLDERVIEWMODE mode = FVM_AUTO;
             view->GetCurrentFolderFlags(&flags); view->GetViewModeAndIconSize(&mode, &iconSize); view->Release();
         }
-        return SendEvent(EventKind::PositionsSnapshot, request, RECT{ count, spacing.x, spacing.y, (flags & FWF_SNAPTOGRID) ? 1 : 0 },
+        // Bottom bit 0: Explorer aligns icons to its grid. Bit 1: Explorer arranges the icons by itself.
+        int arrangement = ((flags & FWF_SNAPTOGRID) ? 1 : 0) | (folderView->GetAutoArrange() == S_OK ? 2 : 0);
+        return SendEvent(EventKind::PositionsSnapshot, request, RECT{ count, spacing.x, spacing.y, arrangement },
             POINT{iconSize, static_cast<LONG>(g_instanceId)}, points);
     }
 
@@ -1194,6 +1305,7 @@ namespace
 
     bool PositionViewport(int fence)
     {
+        ShellCall call;
         bool batch = StartPaintBatch(true);
         struct Finish { bool Active; ~Finish() { if (Active) EndPaintBatch(); } } finish{batch};
         PositionedItems moved;
@@ -1249,7 +1361,7 @@ namespace
         catch (...) { current.ScrollRow = previous; QueueFrame(); return false; }
         UpdateDesktopBackdrop();
         SendPositionsSnapshot();
-        SendEvent(EventKind::ScrollChanged, fence, RECT{row, static_cast<LONG>(g_instanceId), 0, 0}, POINT{});
+        Notify(EventKind::ScrollChanged, fence, RECT{row, static_cast<LONG>(g_instanceId), 0, 0});
         ForgetArea(FullRect(current));
         return true;
     }
@@ -1287,32 +1399,25 @@ namespace
         IFolderView* view = DesktopFolderView();
         if (!view) return;
         struct Release { IFolderView* View; ~Release() { View->Release(); } } release{view};
+        ShellCall call;
         bool batch = StartPaintBatch(true);
         struct Finish { bool Active; ~Finish() { if (Active) EndPaintBatch(); } } finish{batch};
         PositionedItems parked;
         std::vector<POINT> occupied;
         int count = 0;
-        if (FAILED(view->ItemCount(SVGIO_ALLVIEW, &count)) || count < 0 || count > 4096) return;
+        if (FAILED(view->ItemCount(SVGIO_ALLVIEW, &count)) || count < 0) return;
         for (int index = 0; index < count; index++)
         {
             PITEMID_CHILD item = nullptr; POINT point = {};
             if (FAILED(view->Item(index, &item)) || !item) continue;
             if (FAILED(view->GetItemPosition(item, &point))) { CoTaskMemFree(item); continue; }
-            if (point.x <= -20000) parked.Items.push_back(item);
+            if (IsParkedPosition(point)) parked.Items.push_back(item);
             else { occupied.push_back(point); CoTaskMemFree(item); }
         }
+        if (parked.Items.empty()) return;
         RECT area = {}; GetClientRect(g_list, &area);
-        int cw = (std::max)(40, g_state.CellWidth), ch = (std::max)(40, g_state.CellHeight);
-        for (size_t i = 0; i < parked.Items.size(); i++)
-        {
-            POINT free = {g_state.GridOriginX + g_state.AnchorInset, g_state.GridOriginY};
-            bool found = false;
-            for (int y = g_state.GridOriginY; y + ch <= area.bottom && !found; y += ch)
-                for (int x = g_state.GridOriginX + g_state.AnchorInset; x + cw - g_state.AnchorInset <= area.right; x += cw)
-                    if (std::none_of(occupied.begin(), occupied.end(), [&](POINT p) { return std::abs(p.x - x) < cw && std::abs(p.y - y) < ch; }))
-                    { free = {x, y}; found = true; break; }
-            occupied.push_back(free); parked.Points.push_back(free);
-        }
+        parked.Points = FreeCells(occupied, parked.Items.size(), area, g_state.GridOriginX, g_state.GridOriginY,
+            (std::clamp)(g_state.CellWidth, 40, 512), (std::clamp)(g_state.CellHeight, 40, 512), g_state.AnchorInset);
         if (!parked.Items.empty()) view->SelectAndPositionItems(static_cast<UINT>(parked.Items.size()),
             const_cast<PCUITEMID_CHILD*>(parked.Items.data()), parked.Points.data(), SVSI_POSITIONITEM);
     }
@@ -1407,9 +1512,11 @@ namespace
         g_dragFence = -1;
         LONGLONG notification = Ticks();
         SendPositionsSnapshot();
-        SendEvent(EventKind::FenceRectChanged, fence, g_dragRect, POINT{});
+        Notify(EventKind::FenceRectChanged, fence, g_dragRect);
         g_profile.NotifyUs = Microseconds(Ticks() - notification);
-        g_stateDeferred = false;
+        // A publication that arrived during the drag is read now, unless the move still has to reach Nax-Folders; then
+        // RetryNotices reads it once Nax-Folders has the move.
+        if (g_stateDeferred && g_notices.empty()) { g_stateDeferred = false; PostMessageW(g_list, g_stateMessage, 0, 0); }
     }
 
     // The same rounding as Math.Round in Nax-Folders (halves to the even number), so both sides snap to the same line.
@@ -1705,7 +1812,8 @@ namespace
         }
         if (message == g_stateMessage)
         {
-            if (g_drag != DragMode::None) { g_stateDeferred = true; return 1; }
+            // A publication made before Nax-Folders has a pending fence move or scroll would put the fence back.
+            if (g_drag != DragMode::None || !g_notices.empty()) { g_stateDeferred = true; return 1; }
             auto previousStamp = PresentationStamp(g_state);
             std::vector<RECT> previousAreas;
             for (int i = 0; i < g_state.Count; i++) previousAreas.push_back(FullRect(g_state.Fences[i]));
@@ -1729,7 +1837,15 @@ namespace
         }
         if (message == g_detachMessage)
         {
-            Detach();
+            // Inside a shell call or a paint that pumps messages, detaching now would release the folder view or free the
+            // icon surface under the caller. The detach then runs from a timer once those calls have returned.
+            if (DetachMustWait())
+            {
+                g_detachPending = true;
+                SetTimer(hwnd, DetachTimer, 50, nullptr);
+                return 1;
+            }
+            Detach(true);
             return 1;
         }
         POINT point = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
@@ -1860,7 +1976,17 @@ namespace
             if (!ItemAt(point))
             {
                 bool inRolledBody = false;
-                if (FenceAt(point, &inRolledBody) < 0) SendEvent(EventKind::DesktopDoubleClick, -1, RECT{}, ToScreen(point));
+                if (FenceAt(point, &inRolledBody) < 0 && !SendEvent(EventKind::DesktopDoubleClick, -1, RECT{}, ToScreen(point)) && g_state.HiddenAll)
+                {
+                    // Nax-Folders does not respond, but the user must always be able to bring hidden icons back. A later
+                    // publication from Nax-Folders decides again.
+                    g_state.HiddenAll = 0;
+                    ForgetAllFences();
+                    UpdateDesktopBackdrop();
+                    g_forceFrame = true;
+                    QueueFrame();
+                    RedrawAllItems();
+                }
             }
             break;
         }
@@ -1940,10 +2066,30 @@ namespace
                 SendEvent(EventKind::PositionsChanged);
                 return 0;
             }
+            if (wParam == NoticeTimer) { RetryNotices(); return 0; }
+            if (wParam == DetachTimer)
+            {
+                if (!DetachMustWait())
+                {
+                    KillTimer(hwnd, DetachTimer);
+                    bool pending = g_detachPending;
+                    g_detachPending = false;
+                    if (pending) Detach(true);
+                }
+                return 0;
+            }
+            if (wParam == ControllerTimer)
+            {
+                // Used only when the wait for the controller's end could not be registered.
+                if (g_controllerProcess && WaitForSingleObject(g_controllerProcess, 0) == WAIT_OBJECT_0) PostMessageW(hwnd, g_detachMessage, 0, 0);
+                return 0;
+            }
 
             break;
         case WM_NCDESTROY:
-            Detach();
+            // The desktop list goes away while Explorer keeps running. Nax-Folders did not ask for this, so it may attach
+            // the module again to the new list.
+            Detach(false);
             break;
         }
         if (message == LVM_SETITEMCOUNT || message == LVM_INSERTITEMW || message == LVM_INSERTITEMA || message == LVM_DELETEITEM ||
@@ -1955,13 +2101,22 @@ namespace
         return DefSubclassProc(hwnd, message, wParam, lParam);
     }
 
-    void Detach()
+    // requested: Nax-Folders asked for it or ended. Only then is the same controller refused when it tries to attach again.
+    void Detach(bool requested)
     {
         if (!g_attached) return;
+        g_detachPending = false;
+        KillTimer(g_list, DetachTimer);
+        KillTimer(g_list, NoticeTimer); g_notices.clear(); g_stateDeferred = false;
+        KillTimer(g_list, ControllerTimer);
         FinishPaintBatch();
         KillTimer(g_list, FrameTimer); g_framePending = false; g_lastFrame = 0; g_forceFrame = true;
         KillTimer(g_list, FlushFrameTimer); g_framePosted = false;
-        g_detachedForController = g_state.ControllerProcessId;
+        if (requested)
+        {
+            g_detachedForController = g_state.ControllerProcessId;
+            g_detachedForWindow = g_state.ControllerWindow;
+        }
         if (g_drag != DragMode::None) EndDrag(false);
         g_scrollFence = -1; g_wheelFence = -1; g_wheelRemainder = 0;
         if (GetCapture() == g_list) ReleaseCapture();
@@ -2001,6 +2156,7 @@ namespace
         g_controllerWait = nullptr;
         if (g_controllerProcess) CloseHandle(g_controllerProcess);
         g_controllerProcess = nullptr;
+        g_detached = true;
         SendEvent(EventKind::Detached);
     }
 
@@ -2027,10 +2183,10 @@ namespace
             }
             HWND list = defView ? FindWindowExW(defView, nullptr, L"SysListView32", L"FolderView") : nullptr;
             if (!list || GetWindowThreadProcessId(list, nullptr) != GetCurrentThreadId()) return;
-            if (!ReadState() || g_state.ControllerProcessId == g_detachedForController) return;
-            // Stay loaded after Nax-Folders removes its hook, so a subclass procedure never points into unloaded code.
-            HMODULE self = nullptr;
-            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&Attach), &self);
+            if (!ReadState()) return;
+            // A controller that asked the module to detach is not taken again. A new controller has another window, even
+            // when Windows gives it the process ID of the one before.
+            if (g_state.ControllerProcessId == g_detachedForController && g_state.ControllerWindow == g_detachedForWindow) return;
             g_list = list;
             g_defView = defView;
             g_layered = (GetWindowLongPtrW(defView, GWL_EXSTYLE) & WS_EX_LAYERED) != 0;
@@ -2054,7 +2210,19 @@ namespace
                 g_controllerProcess = nullptr;
                 return;
             }
-            RegisterWaitForSingleObject(&g_controllerWait, g_controllerProcess, ControllerEnded, nullptr, INFINITE, WT_EXECUTEONLYONCE);
+            // Stay loaded after Nax-Folders removes its hook, so a subclass procedure never points into unloaded code. The
+            // module is pinned only once its subclasses are in place; a failed attempt leaves nothing behind in Explorer.
+            HMODULE self = nullptr;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&Attach), &self);
+            // A previous attachment's timers and frame state never carry over.
+            g_detached = false; g_detachPending = false;
+            g_framePosted = false; g_framePending = false; g_stateDeferred = false; g_notices.clear();
+            if (!RegisterWaitForSingleObject(&g_controllerWait, g_controllerProcess, ControllerEnded, nullptr, INFINITE, WT_EXECUTEONLYONCE))
+            {
+                // Without the wait, a timer checks whether Nax-Folders still runs.
+                g_controllerWait = nullptr;
+                SetTimer(g_list, ControllerTimer, 2000, nullptr);
+            }
             g_attached = true;
             UpdateDesktopBackdrop();
             g_needsWakePaint = true;
@@ -2071,7 +2239,14 @@ namespace
 
 extern "C" __declspec(dllexport) LRESULT CALLBACK NaxFoldersHookProc(int code, WPARAM wParam, LPARAM lParam)
 {
-    if (code >= 0 && !g_attached) Attach();
+    // While the hook is installed it sees every message of Explorer's desktop thread. An attempt that fails (for example
+    // for a controller that asked the module to detach) is repeated at most every 250 ms, not on every message.
+    static ULONGLONG lastAttempt;
+    if (code >= 0 && !g_attached && GetTickCount64() - lastAttempt >= 250)
+    {
+        lastAttempt = GetTickCount64();
+        Attach();
+    }
     return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 

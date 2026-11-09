@@ -39,8 +39,9 @@ DefaultDirName={localappdata}\Programs\{#AppName}
 DisableProgramGroupPage=yes
 DisableDirPage=yes
 PrivilegesRequired=lowest
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+; The Explorer module is an x64 DLL. It cannot load into the native Explorer of ARM64 Windows, so only x64 Windows is allowed.
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
 MinVersion=10.0.19041
 OutputDir={#OutputDir}
 OutputBaseFilename={#InstallerBaseName}
@@ -100,6 +101,8 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
+  // A clean-up left by an earlier uninstall must not remove the module copies of this installation.
+  RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\RunOnce', '{#RunValueName} cleanup');
   if not StopApp(ExpandConstant('{app}\{#AppExeName}')) then
     Result := CustomMessage('CloseFailed');
 end;
@@ -108,6 +111,22 @@ function InitializeUninstall(): Boolean;
 begin
   Result := StopApp(ExpandConstant('{app}\{#AppExeName}'));
   if not Result then MsgBox(CustomMessage('CloseFailed'), mbError, MB_OK);
+end;
+
+// The app runs its Explorer module from copies in %LOCALAPPDATA%\NaxFolders\shell. They are program code, not user data,
+// so they always go. The copy Explorer still has loaded stays locked until Explorer restarts; a one-time command at the
+// next sign-in removes it then, when nothing loads it any more.
+procedure RemoveModuleCopies;
+var
+  Folder, Parent: String;
+begin
+  Parent := ExpandConstant('{localappdata}\NaxFolders');
+  Folder := Parent + '\shell';
+  if not DirExists(Folder) then exit;
+  DelTree(Folder, True, True, True);
+  if DirExists(Folder) then
+    RegWriteStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\RunOnce', '{#RunValueName} cleanup',
+      ExpandConstant('{cmd}') + ' /d /c rd /s /q "' + Folder + '" & rd "' + Parent + '"');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -119,5 +138,6 @@ begin
     if not UninstallSilent then
       if MsgBox(CustomMessage('DeleteUserData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
         DelTree(ExpandConstant('{localappdata}\NaxFolders'), True, True, True);
+    RemoveModuleCopies;
   end;
 end;

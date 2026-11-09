@@ -65,6 +65,14 @@ public static class Program
 
     private static int RunApp()
     {
+        // An elevated process does not receive Explorer's WM_COPYDATA (User Interface Privilege Isolation), so the module
+        // could never report back. Refusing to start is clearer than warning about a failed attachment again and again.
+        if (IsElevatedAboveExplorer())
+        {
+            Log.Write("Started elevated; not starting.");
+            MessageBox.Show(Loc.RunningElevated, Loc.AppName, MessageBoxButton.OK, MessageBoxImage.Warning);
+            return 3;
+        }
         Win32.AllowDarkMenus();
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         app.Resources.MergedDictionaries.Add((ResourceDictionary)XamlReader.Parse(Styles));
@@ -96,6 +104,20 @@ public static class Program
             controller.Shutdown();
         }
     }
+
+    /// <summary>
+    /// True for the elevated half of a split administrator token, which is what "Run as administrator" gives while User
+    /// Account Control is on. Explorer then runs below this process. With User Account Control off, both run alike.
+    /// </summary>
+    private static bool IsElevatedAboveExplorer()
+    {
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        const int TokenElevationType = 18, TokenElevationTypeFull = 2;
+        return GetTokenInformation(identity.Token, TokenElevationType, out int type, sizeof(int), out _) && type == TokenElevationTypeFull;
+    }
+
+    [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(IntPtr token, int informationClass, out int information, int length, out int returnLength);
 
     private static bool Signal(string name)
     {

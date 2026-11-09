@@ -64,7 +64,7 @@ internal sealed class DesktopController
     /// Desktop renames of this session in order, numbered from one. Each undo state carries the count of renames made
     /// before it was taken, and a restored state gets exactly the renames made after that.
     /// </summary>
-    private readonly List<(long Number, string OldId, string NewId)> _renames = [];
+    private readonly List<(long Number, string OldId, string NewId, bool ReplacesExisting)> _renames = [];
     private long _renameCount;
     private bool _autoArrangeShown;
     private readonly DateTime _startedAt = DateTime.Now;
@@ -447,8 +447,11 @@ internal sealed class DesktopController
                 watcher.Renamed += (_, e) => _ui.BeginInvoke(() =>
                 {
                     _nativeSnapshot = null;
-                    LayoutEditor.RenameItem(_layout, e.OldFullPath, e.FullPath);
-                    _renames.Add((++_renameCount, e.OldFullPath, e.FullPath));
+                    // A file with the new name was on the desktop at the last reading: the rename replaced it, as an
+                    // editor's safe save does, and that file keeps its place.
+                    bool replacesExisting = _snapshot?.Positions.ContainsKey(e.FullPath) == true;
+                    LayoutEditor.RenameItem(_layout, e.OldFullPath, e.FullPath, replacesExisting);
+                    _renames.Add((++_renameCount, e.OldFullPath, e.FullPath, replacesExisting));
                     TrimRenames();
                     ScheduleSave();
                     Restart(_syncTimer);
@@ -543,7 +546,7 @@ internal sealed class DesktopController
         _dragGeneration++;
         Dictionary<string, DateTime> known = _layout.KnownItems;
         _layout = LayoutJson.Deserialize(state);
-        LayoutEditor.KeepIdentities(_layout, known, _renames.Where(rename => rename.Number > renamesBefore).Select(rename => (rename.OldId, rename.NewId)), DateTime.Now);
+        LayoutEditor.KeepIdentities(_layout, known, _renames.Where(rename => rename.Number > renamesBefore).Select(rename => (rename.OldId, rename.NewId, rename.ReplacesExisting)), DateTime.Now);
         TrimRenames();
         EnsureArrangement();
         ScheduleSave();

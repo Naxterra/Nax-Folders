@@ -69,13 +69,13 @@ internal static class LayoutTests
             LayoutEditor.RenameItem(layout, "2", "2b");
             layout.KnownItems["new"] = new DateTime(2026, 2, 1);
             DateTime now = new(2026, 2, 2);
-            LayoutEditor.KeepIdentities(restored, layout.KnownItems, [("2", "2b")], now);
+            LayoutEditor.KeepIdentities(restored, layout.KnownItems, [("2", "2b", false)], now);
             Check.Equal("1,2b,3", restored.Fences.First(fence => fence.Id == a.Id).Tabs[0].Items, "restored fence A");
             Check.That(restored.KnownItems.ContainsKey("2b") && !restored.KnownItems.ContainsKey("2"), "the old name came back");
             Check.That(restored.KnownItems.ContainsKey("new"), "an item seen after the undo point would be sorted again as new");
             // Renaming there and back again ends with the current name.
             DesktopLayout twice = LayoutJson.Deserialize(LayoutJson.Serialize(restored));
-            LayoutEditor.KeepIdentities(twice, layout.KnownItems, [("2b", "2c"), ("2c", "2b")], now);
+            LayoutEditor.KeepIdentities(twice, layout.KnownItems, [("2b", "2c", false), ("2c", "2b", false)], now);
             Check.Equal("1,2b,3", twice.Fences.First(fence => fence.Id == a.Id).Tabs[0].Items, "rename chain");
         }));
         tests.Add(("LayoutTests.cs", "undo_marks_replay_only_renames_made_after_the_restored_state", "Each undo and redo state remembers how many renames came before it, and old renames are no longer needed once no state predates them.", () =>
@@ -88,7 +88,7 @@ internal static class LayoutTests
             Check.That(history.Redo("after two renames", currentMark: 2) == "now, after three renames" && history.LastMark == 3, "redo lost the rename count of its state");
             Check.That(new UndoHistory().OldestMark is null, "an empty history reported a state");
         }));
-        tests.Add(("LayoutTests.cs", "rename_onto_a_deleted_files_name_replaces_its_stale_entry", "Renaming b to the name of a deleted file a moves b's own place to the new name and drops the deleted file's leftover entry.", () =>
+        tests.Add(("LayoutTests.cs", "rename_onto_a_deleted_files_name_replaces_its_stale_entry", "Renaming b to the name of a deleted file a moves b's own place to the new name and drops the leftover entry, while a save that renames a temporary file over the original keeps the original's place.", () =>
         {
             DesktopLayout layout = TwoFences(out Fence a, out Fence b);
             layout.Arrangements["one"] = new Arrangement { Icons = { ["2"] = new IconPlacement { X = 1 }, ["4"] = new IconPlacement { X = 4 } } };
@@ -103,9 +103,21 @@ internal static class LayoutTests
             b.Tabs[0].Items.Add("note.txt");
             LayoutEditor.RenameItem(layout, "note.txt", "Note.txt");
             Check.Equal("2,5,Note.txt", b.Tabs[0].Items, "a case-only rename removed the item");
-            // An editor saves by renaming a temporary file over the original; the original keeps its place.
-            LayoutEditor.RenameItem(layout, "Note.txt.tmp", "Note.txt");
+            // An editor saves by renaming a temporary file over the original; the original keeps its place, also when a
+            // sync already learned about the temporary file and a rule sorted it into a fence.
+            layout.Arrangements["one"].Icons["Note.txt"] = new IconPlacement { X = 9 };
+            layout.KnownItems["Note.txt"] = new DateTime(2026, 1, 10);
+            a.Tabs[0].Items.Add("Note.txt.tmp");
+            layout.KnownItems["Note.txt.tmp"] = new DateTime(2026, 1, 11);
+            LayoutEditor.RenameItem(layout, "Note.txt.tmp", "Note.txt", replacesExisting: true);
             Check.Equal("2,5,Note.txt", b.Tabs[0].Items, "a save through a temporary file removed the saved file from its fence");
+            Check.Equal("1,3", a.Tabs[0].Items, "the temporary file's fence entry stayed behind");
+            Check.That(layout.Arrangements["one"].Icons["Note.txt"].X == 9 && layout.KnownItems["Note.txt"] == new DateTime(2026, 1, 10) && !layout.KnownItems.ContainsKey("Note.txt.tmp"),
+                "the saved file's position or history was replaced by the temporary file's");
+            // A rename from a name the layout never saw onto a deleted file's leftover entry still clears that entry.
+            a.Tabs[0].Items.Add("Gone.txt");
+            LayoutEditor.RenameItem(layout, "Fresh.txt", "Gone.txt");
+            Check.Equal("1,3", a.Tabs[0].Items, "a deleted file's leftover entry kept its fence for a new file");
         }));
         tests.Add(("LayoutTests.cs", "undo_does_not_bring_back_forgotten_items", "A state restored by undo forgets the items the current layout has already forgotten, so the next sync does not forget them again.", () =>
         {

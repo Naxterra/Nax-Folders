@@ -35,6 +35,7 @@ public static class MonitorSetup
                 Width = placement.Width,
                 Height = placement.Height,
                 RolledUp = placement.RolledUp,
+                ScrollRow = placement.ScrollRow,
             };
             result.Fences[id] = ClampFence(moved, to);
         }
@@ -62,7 +63,8 @@ public static class MonitorSetup
         height = Math.Clamp(height, Math.Min(MinFenceHeight, work.Height), Math.Max(MinFenceHeight, work.Height));
         double x = Math.Clamp(Finite(placement.X, work.X), work.X, Math.Max(work.X, work.Right - width));
         double y = Math.Clamp(Finite(placement.Y, work.Y), work.Y, Math.Max(work.Y, work.Bottom - height));
-        return new FencePlacement { Monitor = monitor.Key, X = x, Y = y, Width = width, Height = height, RolledUp = placement.RolledUp };
+        return new FencePlacement { Monitor = monitor.Key, X = x, Y = y, Width = width, Height = height,
+            RolledUp = placement.RolledUp, ScrollRow = Math.Clamp(placement.ScrollRow, 0, 4095) };
     }
 
     /// <summary>The monitor a placement belongs to in the current setup; unknown monitors fall back to the primary one.</summary>

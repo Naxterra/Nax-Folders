@@ -32,7 +32,8 @@ internal static class DesktopDragSelfTest
             PaintBatches = Values[10].X, SuppressedPaints = Values[10].Y, RepaintMessage = Values[11].X, StateMessage = Values[11].Y,
             Replays = Values[12].X, TotalReplayMs = Values[12].Y / 1000.0, MaxReplayMs = Values[13].X / 1000.0, FastReplays = Values[13].Y,
             NestedPaints = Values[14].X, MaxDrawDepth = Values[14].Y,
-            ObservedFrames = Values[15].X, IconUploads = Values[15].Y, BackgroundUpdates = Values[16].X, BackgroundError = Values[16].Y };
+            ObservedFrames = Values[15].X, IconUploads = Values[15].Y, BackgroundUpdates = Values[16].X, BackgroundError = Values[16].Y,
+            PreviewRetiredAfterPaint = Values[17].X, PreviewRetireTimeouts = Values[17].Y };
     }
 
     public static int Run(string folder, bool visual, bool scroll = false, bool exitWhileScrolled = false)
@@ -69,7 +70,7 @@ internal static class DesktopDragSelfTest
             }
             controller.DiagnosticEvent += (e, points) =>
             {
-                if (e.Kind == ShellEventKind.DragProfile && points.Count >= 17) pending?.TrySetResult(new Profile(e, points));
+                if (e.Kind == ShellEventKind.DragProfile && points.Count >= 18) pending?.TrySetResult(new Profile(e, points));
             };
             void Send(int operation, int index = 0, int x = 0, int y = 0)
             {
@@ -126,6 +127,8 @@ internal static class DesktopDragSelfTest
                     await Task.Delay(8);
                 }
                 double movementMs = watch.Elapsed.TotalMilliseconds;
+                Profile moving = await ReadProfile();
+                bool hadPreview = moving.Ghost != IntPtr.Zero && IsWindowVisible(moving.Ghost);
                 Send(3);
                 var settle = Stopwatch.StartNew();
                 using var probeCancellation = new CancellationTokenSource();
@@ -152,11 +155,11 @@ internal static class DesktopDragSelfTest
                 int tailBackgrounds = profile.Values[16].X - settled.Values[16].X;
                 if (tailUploads != 0 || tailBackgrounds != 0 || profile.Values[16].Y != 0)
                     throw new InvalidOperationException($"{name}: post-drop tail still wrote icons/backgrounds ({tailUploads}/{tailBackgrounds}), backdrop error={profile.Values[16].Y}.");
-                if (profile.Values.Count > 17)
+                if (profile.Values.Count > 18)
                 {
                     using var explorer = Process.GetProcessesByName("explorer").Single();
                     var modules = explorer.Modules.Cast<ProcessModule>().ToArray();
-                    File.WriteAllLines(Path.Combine(folder, "paint-stack.txt"), profile.Values.Skip(17).Select(p =>
+                    File.WriteAllLines(Path.Combine(folder, "paint-stack.txt"), profile.Values.Skip(18).Select(p =>
                     {
                         long address = unchecked((long)(((ulong)(uint)p.Y << 32) | (uint)p.X));
                         ProcessModule? module = modules.FirstOrDefault(m => address >= m.BaseAddress.ToInt64() && address - m.BaseAddress.ToInt64() < m.ModuleMemorySize);
@@ -164,6 +167,8 @@ internal static class DesktopDragSelfTest
                     }));
                 }
                 SharedFence actual = ReadState().Fences[index];
+                if (actual.ScrollRow != fence.ScrollRow)
+                    throw new InvalidOperationException($"{name}: moving the fence changed its visible page from {fence.ScrollRow} to {actual.ScrollRow}.");
                 var committed = new PixelRect(actual.Left, actual.Top, actual.Right, actual.Bottom);
                 if (committed != profile.Rect) throw new InvalidOperationException($"The controller changed the native drop rectangle for {name}: native={profile.Rect}, controller={committed}.");
                 results.Add(new { Fence = name, From = from, To = committed, MovementMs = movementMs,
@@ -176,6 +181,8 @@ internal static class DesktopDragSelfTest
                     controller.DiagnosticMaxReadMs, controller.DiagnosticMaxMoveMs, controller.DiagnosticReadTrace, Native = profile.Metrics });
                 File.WriteAllText(Path.Combine(folder, "batch-probe.txt"), $"List: {DesktopPaintBatch.LastWindow}; expected list: {list}; reply: {DesktopPaintBatch.LastReply}; error: {DesktopPaintBatch.LastError}; process: {Environment.ProcessId}");
                 File.WriteAllText(Path.Combine(folder, "metrics.json"), JsonSerializer.Serialize(results, new JsonSerializerOptions { WriteIndented = true }));
+                if (profile.Values[17].X != (hadPreview ? 1 : 0) || profile.Values[17].Y != 0)
+                    throw new InvalidOperationException($"{name}: preview handoff failed (shown={hadPreview}, completed={profile.Values[17].X}, timeouts={profile.Values[17].Y}).");
                 if (profile.Values[4].Y > 250000 || responsiveness.Any(ms => ms > 250))
                     throw new InvalidOperationException($"{name} stalled the desktop longer than 250 ms; see metrics.json.");
                 if (profile.Values[8].X != 0) throw new InvalidOperationException($"The native preview failed for {name}: Win32 error {profile.Values[8].X}.");

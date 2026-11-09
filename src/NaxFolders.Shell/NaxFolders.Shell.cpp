@@ -38,6 +38,7 @@ namespace
     constexpr UINT_PTR PaintBatchTimer = 0x4E414A;
     constexpr UINT_PTR FrameTimer = 0x4E414B;
     constexpr UINT_PTR FlushFrameTimer = 0x4E414C;
+    constexpr UINT_PTR PreviewRetireTimer = 0x4E414D;
     constexpr int EdgeSize = 6;
     constexpr int CornerSize = 14;
     constexpr int MinWidth = 120;
@@ -92,6 +93,8 @@ namespace
     int g_hoverFence = -1;
     bool g_iconDragging;
     bool g_previewActive;
+    bool g_previewRetiring;
+    int g_previewRetired, g_previewRetireTimeouts;
     bool g_itemLayoutReusable;
     bool g_stateDeferred;
     PreviewPacer g_previewPacer;
@@ -146,6 +149,7 @@ namespace
     void FinishPaintBatch();
     void EndPaintBatch();
     bool UpdateDesktopBackdrop();
+    void CompletePreviewTransition();
     LONGLONG Ticks() { LARGE_INTEGER value; QueryPerformanceCounter(&value); return value.QuadPart; }
     LONGLONG Frequency() { static LONGLONG value = [] { LARGE_INTEGER frequency; QueryPerformanceFrequency(&frequency); return frequency.QuadPart; }(); return value; }
     int Microseconds(LONGLONG duration)
@@ -268,6 +272,21 @@ namespace
         }
         CloseHandle(mapping);
         return ok;
+    }
+
+    unsigned long long PresentationStamp(const SharedState& state)
+    {
+        unsigned long long stamp = 14695981039346656037ULL;
+        auto add = [&](const void* value, size_t count)
+        {
+            const auto* bytes = static_cast<const BYTE*>(value);
+            for (size_t i = 0; i < count; i++) stamp = (stamp ^ bytes[i]) * 1099511628211ULL;
+        };
+        // Controller identity and publication sequence do not change any pixels.
+        add(&state.HiddenAll, offsetof(SharedState, Fences) - offsetof(SharedState, HiddenAll));
+        add(state.Fences, static_cast<size_t>(state.Count) * sizeof(SharedFence));
+        add(state.Owners, static_cast<size_t>(state.OwnerCount) * sizeof(SharedOwner));
+        return stamp;
     }
 
     // Fills a rectangle with one premultiplied ARGB color, so it shows correctly in Explorer's layered icon view.
@@ -416,7 +435,8 @@ namespace
         add(&g_state.HiddenAll, sizeof(g_state.HiddenAll)); add(&g_state.PresentationOpacity, sizeof(g_state.PresentationOpacity));
         add(&g_state.HeaderHeight, sizeof(g_state.HeaderHeight)); add(&g_state.FontHeight, sizeof(g_state.FontHeight));
         add(&g_state.Count, sizeof(g_state.Count)); add(g_state.Fences, static_cast<size_t>(g_state.Count) * sizeof(SharedFence));
-        add(&g_hoverFence, sizeof(g_hoverFence)); add(&g_previewActive, sizeof(g_previewActive)); add(&g_dragFence, sizeof(g_dragFence));
+        int previewFence = g_previewActive ? g_dragFence : -1;
+        add(&g_hoverFence, sizeof(g_hoverFence)); add(&previewFence, sizeof(previewFence));
         add(&g_icons.Revision, sizeof(g_icons.Revision));
         try { return g_backdrop.Update(g_list, g_defView, g_instance, stamp, [](ArgbSurface& image)
         { PaintFences(image.Dc); g_icons.PreserveIcons(image, static_cast<BYTE>(g_state.PresentationOpacity)); }); }
@@ -783,6 +803,7 @@ namespace
                     g_lastFrame = Ticks(); g_forceFrame = false;
                     g_composedPaintSerial = g_currentPaintSerial;
                     if (g_framePending) { KillTimer(g_list, FrameTimer); g_framePending = false; }
+                    CompletePreviewTransition();
                     return result;
                 }
                 if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && g_replaying)
@@ -825,6 +846,7 @@ namespace
                     g_lastFrame = Ticks(); g_forceFrame = false;
                     g_composedPaintSerial = g_currentPaintSerial;
                     if (g_framePending) { KillTimer(g_list, FrameTimer); g_framePending = false; }
+                    CompletePreviewTransition();
                     return result;
                 }
                 if (draw->nmcd.dwDrawStage == CDDS_POSTPAINT) g_drawDepth = 0;
@@ -862,10 +884,24 @@ namespace
         if (g_ghost) ShowWindow(g_ghost, SW_HIDE);
     }
 
+    void CompletePreviewTransition()
+    {
+        // The preview covers the drop until the final native icon plane and backdrop are both ready.
+        // Hiding it from EndDrag exposed the old/empty target for one or two compositor frames.
+        if (!g_previewRetiring || g_needsWakePaint || g_framePosted || g_paintBatchDepth || g_drawDepth) return;
+        HideGhost();
+        g_previewRetiring = false;
+        g_previewRetired++;
+        KillTimer(g_list, PreviewRetireTimer);
+        g_dragIcons.reset();
+    }
+
     void DestroyGhost()
     {
         if (g_ghost) DestroyWindow(g_ghost);
         g_ghost = nullptr;
+        g_previewRetiring = false;
+        KillTimer(g_list, PreviewRetireTimer);
         g_dragIcons.reset();
     }
 
@@ -942,7 +978,9 @@ namespace
             return;
         }
         POINT position = ToScreen(POINT{ shown.left, shown.top });
-        SetWindowPos(g_ghost, nullptr, position.x, position.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        // Position-only layered updates retain the existing bitmap without repainting uncovered desktop regions.
+        g_previewError = UpdateLayeredWindow(g_ghost, nullptr, &position, nullptr, nullptr, nullptr, 0, nullptr, 0)
+            ? 0 : static_cast<int>(GetLastError());
     }
 
     // Kept on Explorer's desktop thread. Resolve it once through ShellWindows, outside paint notifications.
@@ -1258,15 +1296,27 @@ namespace
         g_previewActive = false;
         g_itemLayoutReusable = false;
         g_needsWakePaint = true;
-        g_dragIcons.reset();
         if (GetCapture() == g_list) ReleaseCapture();
         if (commit && mode == DragMode::Move) SnapMove(g_dragRect);
+        g_previewRetiring = g_ghost && IsWindowVisible(g_ghost);
+        if (g_previewRetiring)
+        {
+            ShowGhost(commit ? g_dragRect : g_dragOriginal);
+            SetTimer(g_list, PreviewRetireTimer, 250, nullptr);
+        }
+        else g_dragIcons.reset();
         if (!commit || EqualRect(&g_dragRect, &g_dragOriginal))
         {
             UpdateDesktopBackdrop();
-            HideGhost();
             g_dragFence = -1;
+            g_forceFrame = true;
+            QueueFrame();
             ForgetArea(g_dragOriginal);
+            if (g_previewRetiring)
+            {
+                KillTimer(g_list, FlushFrameTimer); g_framePosted = false;
+                UpdateWindow(g_list);
+            }
             if (g_stateDeferred) PostMessageW(g_list, g_stateMessage, 0, 0);
             g_stateDeferred = false;
             return;
@@ -1285,7 +1335,13 @@ namespace
         QueueFrame();
         ForgetArea(g_dragOriginal);
         ForgetArea(g_dragRect);
-        HideGhost();
+        if (g_previewRetiring)
+        {
+            // A covering layered preview can delay the ordinary paint dispatch. Finish the replacement now,
+            // while the retained preview still covers it, rather than depending on a later uncovered WM_PAINT.
+            KillTimer(g_list, FlushFrameTimer); g_framePosted = false;
+            UpdateWindow(g_list);
+        }
         g_dragFence = -1;
         LONGLONG notification = Ticks();
         SendPositionsSnapshot();
@@ -1356,8 +1412,10 @@ namespace
             if (!g_previewActive && g_ghost && IsWindowVisible(g_ghost))
             {
                 g_previewActive = true;
-                UpdateDesktopBackdrop();
+                g_needsWakePaint = true;
+                g_forceFrame = true;
                 ForgetArea(g_dragOriginal);
+                UpdateWindow(g_list);
             }
         }
         else if (!g_previewTimerPending)
@@ -1381,6 +1439,12 @@ namespace
             KillTimer(g_list, FlushFrameTimer); g_framePosted = false; g_forceFrame = true;
             InvalidateRect(g_list, nullptr, FALSE); UpdateWindow(g_list);
         }
+        if (g_previewRetiring)
+        {
+            HideGhost(); g_previewRetiring = false;
+            KillTimer(g_list, PreviewRetireTimer);
+        }
+        g_previewRetired = 0; g_previewRetireTimeouts = 0;
         g_drag = mode;
         g_dragFence = fence;
         g_dragEdges = edges;
@@ -1478,6 +1542,7 @@ namespace
         if (message == RevealItemMessage()) { RevealItem(static_cast<unsigned long long>(wParam)); return 0; }
         if (message == FlushFrameMessage())
         {
+            if (!g_framePosted) return 1;
             g_framePosted = false; KillTimer(hwnd, FlushFrameTimer); g_forceFrame = true;
             InvalidateRect(hwnd, nullptr, FALSE); return 1;
         }
@@ -1556,7 +1621,8 @@ namespace
                     {g_profile.Batches, g_profile.SuppressedPaints}, {static_cast<LONG>(g_stackListMessage), static_cast<LONG>(g_stateMessage)},
                     {g_profile.Replay.Count, g_profile.Replay.TotalUs}, {g_profile.Replay.MaxUs, g_profile.DirectReplays},
                     {g_profile.NestedPaints, g_profile.MaxDrawDepth}, {g_observedFrames, g_iconUploads},
-                    {g_backdrop.Updates - g_backgroundAtDragStart, g_backdrop.Error}};
+                    {g_backdrop.Updates - g_backgroundAtDragStart, g_backdrop.Error},
+                    {g_previewRetired, g_previewRetireTimeouts}};
                 for (USHORT i = 0; i < g_paintStackCount; i++)
                 {
                     ULONG_PTR address = reinterpret_cast<ULONG_PTR>(g_paintStack[i]);
@@ -1576,12 +1642,15 @@ namespace
         if (message == g_stateMessage)
         {
             if (g_drag != DragMode::None) { g_stateDeferred = true; return 1; }
+            auto previousStamp = PresentationStamp(g_state);
+            std::vector<RECT> previousAreas;
+            for (int i = 0; i < g_state.Count; i++) previousAreas.push_back(FullRect(g_state.Fences[i]));
             bool wasHidingAll = g_state.HiddenAll != 0;
             int oldOpacity = g_state.PresentationOpacity;
             SharedFence hovered = g_hoverFence >= 0 ? g_state.Fences[g_hoverFence] : SharedFence{};
             int previousHover = g_hoverFence;
-            ForgetAllFences();
-            ReadState();
+            if (!ReadState() || previousStamp == PresentationStamp(g_state)) return 1;
+            for (const auto& area : previousAreas) ForgetArea(area);
             g_needsWakePaint = true;
             UpdateDesktopBackdrop();
             g_forceFrame = true;
@@ -1761,6 +1830,18 @@ namespace
             return result;
         }
         case WM_TIMER:
+            if (wParam == PreviewRetireTimer)
+            {
+                KillTimer(hwnd, PreviewRetireTimer);
+                if (g_previewRetiring)
+                {
+                    // Allocation or paint failure must never leave a stale preview above the desktop.
+                    g_previewRetireTimeouts++;
+                    HideGhost(); g_previewRetiring = false; g_dragIcons.reset();
+                    g_needsWakePaint = true; QueueFrame();
+                }
+                return 0;
+            }
             if (wParam == FlushFrameTimer)
             {
                 KillTimer(hwnd, FlushFrameTimer); g_framePosted = false; g_forceFrame = true;

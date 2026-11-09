@@ -42,6 +42,22 @@ internal static class ArrangementTests
             FencePlacement clamped = MonitorSetup.ClampFence(new FencePlacement { X = 100, Y = 1000, Width = 300, Height = 200 }, monitor);
             Check.That(clamped.Y + clamped.Height <= 1020, $"bottom at {clamped.Y + clamped.Height}");
         }));
+        tests.Add(("ArrangementTests.cs", "movement_and_monitor_clamping_preserve_visible_scroll_row", "Moving a scrolled fence and adapting it to another monitor setup keep its visible page and roll state.", () =>
+        {
+            MonitorInfo monitor = Check.Monitor(0, 0, 3440, 1440, primary: true);
+            var placement = new FencePlacement { Monitor = monitor.Key, X = 100, Y = 100, Width = 544, Height = 214,
+                ScrollRow = 4, RolledUp = true };
+            for (int move = 0; move < 40; move++)
+            {
+                placement.X += 100; placement.Y += 50;
+                placement = MonitorSetup.ClampFence(placement, monitor);
+                Check.That(placement.ScrollRow == 4 && placement.RolledUp, "a placement check reset the visible page or roll state");
+            }
+            Guid id = Guid.NewGuid();
+            var source = new Arrangement { Monitors = [monitor], Fences = { [id] = placement } };
+            FencePlacement adapted = MonitorSetup.Adapt(source, [Check.Monitor(0, 0, 1920, 1080, primary: true)]).Fences[id];
+            Check.That(adapted.ScrollRow == 4 && adapted.RolledUp, "monitor adaptation reset content state");
+        }));
         tests.Add(("ArrangementTests.cs", "fence_bigger_than_screen_is_shrunk", "A fence larger than the work area shrinks to fit it.", () =>
         {
             MonitorInfo monitor = Check.Monitor(0, 0, 1280, 720, primary: true);

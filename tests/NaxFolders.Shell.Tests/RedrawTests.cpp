@@ -37,6 +37,8 @@ namespace
     void Frame(Surface& surface) { Stage(surface.Image.Dc, CDDS_PREPAINT); Stage(surface.Image.Dc, CDDS_POSTPAINT); GdiFlush(); }
     void Reset()
     {
+        DestroyGhost(); g_drag = DragMode::None; g_dragFence = -1;
+        g_previewRetired = 0; g_previewRetireTimeouts = 0;
         SetWindowSubclass(g_list, ListProc, SubclassId, 0);
         g_icons.Reset();
         g_backdrop.Reset(); g_capturing = false; g_needsWakePaint = false;
@@ -705,6 +707,86 @@ namespace
         Require(retained.Pixels[firstPixel] == 0xFF204080, "the actually repainted icon was not captured");
         Require(retained.Pixels[secondPixel] == Marker, "a single-item paint recaptured unrelated pixels from the full target");
     }
+    void PreviewWaitsForCompletedPaint()
+    {
+        for (bool commit : {false, true})
+        {
+            Reset(); Surface surface; surface.Mark(ItemRect(0)); Frame(surface);
+            BeginDrag(DragMode::Move, 0, 0, {100, 40}, false); UpdateDrag({190, 65});
+            Require(IsWindowVisible(g_ghost), "moving preview was not visible");
+            g_paintBatchDepth = 1; // Deliberately hold the replacement frame past release.
+            EndDrag(commit);
+            Require(g_previewRetiring && IsWindowVisible(g_ghost), "release hid the preview before replacement pixels existed");
+            CompletePreviewTransition();
+            Require(IsWindowVisible(g_ghost), "a queued frame retired the preview too early");
+            g_framePosted = false; KillTimer(g_list, FlushFrameTimer);
+            g_paintBatchDepth = 0;
+            Stage(surface.Image.Dc, CDDS_PREPAINT);
+            Require(IsWindowVisible(g_ghost), "paint preparation exposed an incomplete target");
+            Stage(surface.Image.Dc, CDDS_POSTPAINT);
+            Require(!g_previewRetiring && !IsWindowVisible(g_ghost) && g_previewRetired == 1 && g_previewRetireTimeouts == 0,
+                "the completed frame did not take over the preview exactly once");
+            Frame(surface); Require(g_previewRetired == 1, "later paints repeated the visibility handoff");
+        }
+        Reset();
+        BeginDrag(DragMode::Move, 0, 0, {100, 40}, false); UpdateDrag({190, 65}); g_paintBatchDepth = 1; EndDrag(true);
+        ListProc(g_list, WM_TIMER, PreviewRetireTimer, 0, SubclassId, 0);
+        Require(!g_previewRetiring && !IsWindowVisible(g_ghost) && g_previewRetireTimeouts == 1,
+            "a failed replacement paint left a stale top-level preview behind");
+    }
+    void PreviewMotionDoesNotRepaintDesktop()
+    {
+        Reset(); Surface surface; surface.Mark(ItemRect(0)); Frame(surface);
+        BeginDrag(DragMode::Move, 0, 0, {100, 40}, false);
+        ShowGhost(g_dragOriginal); ValidateRect(g_list, nullptr);
+        int uploads = g_iconUploads, backgrounds = g_backdrop.Updates;
+        for (int step = 1; step <= 120; step++)
+        {
+            RECT rect = g_dragOriginal; OffsetRect(&rect, step, step / 2); ShowGhost(rect);
+            RECT actual = {}; GetWindowRect(g_ghost, &actual);
+            POINT expected = ToScreen({rect.left, rect.top});
+            Require(actual.left == expected.x && actual.top == expected.y && g_previewError == 0,
+                "position-only layered animation did not reach the requested pixel");
+        }
+        Require(!GetUpdateRect(g_list, nullptr, FALSE) && uploads == g_iconUploads && backgrounds == g_backdrop.Updates,
+            "moving the retained preview invalidated or repainted the desktop");
+        DestroyGhost();
+    }
+    void PublicationIdentityDoesNotChangePresentation()
+    {
+        Reset(); auto original = std::make_unique<SharedState>(g_state);
+        auto next = std::make_unique<SharedState>(*original);
+        auto expected = PresentationStamp(*original);
+        next->Sequence++; next->ControllerProcessId++; next->ControllerWindow++;
+        next->Fences[1].Left++; next->Owners[0].Order++;
+        Require(PresentationStamp(*next) == expected, "nonvisual publication metadata or unused entries forced a repaint");
+        next->Fences[0].Left++;
+        Require(PresentationStamp(*next) != expected, "a changed fence rectangle was ignored");
+        *next = *original; next->PresentationOpacity = 128;
+        Require(PresentationStamp(*next) != expected, "an OLED opacity change was ignored");
+        *next = *original; next->OwnerCount = 1; next->Owners[0] = {42, 0, 0};
+        auto owned = PresentationStamp(*next); next->Owners[0].Fence = 1;
+        Require(PresentationStamp(*next) != owned, "changed icon ownership was ignored");
+    }
+    int backdropPositions = 0;
+    LRESULT CALLBACK CountBackdropPositions(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR)
+    {
+        if (message == WM_WINDOWPOSCHANGED) backdropPositions++;
+        return DefSubclassProc(hwnd, message, wParam, lParam);
+    }
+    void BackdropPixelsDoNotRepositionWindows()
+    {
+        Reset();
+        auto paint = [](ArgbSurface& image) { FillArgb(image.Dc, RECT{10, 10, 100, 100}, 0x80102030); };
+        Require(g_backdrop.Update(g_list, g_defView, g_instance, 1, paint), "initial backdrop failed");
+        backdropPositions = 0;
+        SetWindowSubclass(g_backdrop.Window(), CountBackdropPositions, 0x4243, 0);
+        for (int stamp = 2; stamp <= 20; stamp++)
+            Require(g_backdrop.Update(g_list, g_defView, g_instance, stamp, paint), "pixel update failed");
+        Require(g_backdrop.Updates == 20 && backdropPositions == 0,
+            "a pixel-only background change showed, reordered or moved desktop children");
+        RemoveWindowSubclass(g_backdrop.Window(), CountBackdropPositions, 0x4243);
+    }
     void ViewportScrollbar()
     {
         Reset(); auto& fence = g_state.Fences[0];
@@ -776,6 +858,10 @@ int main()
     run("read_only_shell_batches_do_not_toggle_visibility_or_redraw", "Eighty unchanged shell readings preserve geometry and drawing state; only actual positioning schedules a new frame.", ReadBatchDoesNotRepaint);
     run("independent_background_preserves_glyph_colors_and_alpha", "Compositing retains opaque and translucent glyph colors over light/dark wallpapers, including OLED opacity.", BackdropPreservesColors);
     run("ordinary_paint_captures_only_the_drawn_item", "A single-item repaint refreshes that glyph and leaves unrelated retained pixels untouched even with a full-viewport DC clip.", CaptureOnlyPaintedItem);
+    run("preview_remains_until_replacement_paint_completes", "Drop and cancellation keep the preview through paint preparation, retire it exactly once after completion, and bound paint-failure recovery.", PreviewWaitsForCompletedPaint);
+    run("layered_preview_motion_does_not_invalidate_desktop", "120 position-only moves reach exact pixels without desktop invalidation or bitmap uploads.", PreviewMotionDoesNotRepaintDesktop);
+    run("unchanged_publications_do_not_change_presentation", "Sequence/controller metadata and unused entries preserve presentation; geometry, opacity and ownership changes are detected.", PublicationIdentityDoesNotChangePresentation);
+    run("background_pixel_updates_do_not_reposition_windows", "Twenty background images upload without repeated show, reorder or position changes of desktop children.", BackdropPixelsDoNotRepositionWindows);
     KillTimer(g_list, HoverTimer);
     RemoveWindowSubclass(g_list, ListProc, SubclassId);
     RemoveWindowSubclass(g_defView, DefViewProc, SubclassId); DestroyWindow(g_defView); g_icons.Reset(); ImageList_Destroy(images);

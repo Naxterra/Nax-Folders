@@ -9,6 +9,8 @@ namespace nax
         HWND window_ = nullptr;
         std::unique_ptr<ArgbSurface> image_;
         unsigned long long stamp_ = 0;
+        POINT position_ = {};
+        bool placed_ = false;
         static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
         {
             if (message == WM_NCHITTEST) return HTTRANSPARENT;
@@ -24,7 +26,7 @@ namespace nax
         void Reset()
         {
             if (window_) DestroyWindow(window_);
-            window_ = nullptr; image_.reset(); stamp_ = 0; Error = 0; Updates = 0;
+            window_ = nullptr; image_.reset(); stamp_ = 0; placed_ = false; Error = 0; Updates = 0;
         }
         template<typename Paint>
         bool Update(HWND list, HWND view, HINSTANCE instance, unsigned long long stamp, Paint paint)
@@ -53,8 +55,13 @@ namespace nax
             Error = rendered ? 0 : static_cast<int>(GetLastError()); ReleaseDC(nullptr, screen);
             if (!rendered) return false;
             POINT position = {}; MapWindowPoints(list, parent, &position, 1);
-            if (!SetWindowPos(window_, list, position.x, position.y, width, height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW)) { Error = static_cast<int>(GetLastError()); return false; }
+            // Pixel updates do not need another show/reorder/position transaction on the desktop's children.
+            if (!placed_ || resized || position.x != position_.x || position.y != position_.y)
+            {
+                if (!SetWindowPos(window_, list, position.x, position.y, width, height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW)) { Error = static_cast<int>(GetLastError()); return false; }
+                position_ = position; placed_ = true;
+            }
             stamp_ = stamp; Updates++; return true;
         }
     };

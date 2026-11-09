@@ -104,7 +104,11 @@ public static class LayoutJson
                 icons.TryAdd(id, placement);
         }
         arrangement.Icons = icons;
-        foreach (FencePlacement placement in arrangement.Fences.Values) placement.Monitor ??= "";
+        foreach (FencePlacement placement in arrangement.Fences.Values)
+        {
+            placement.Monitor ??= "";
+            placement.ScrollRow = Math.Clamp(placement.ScrollRow, 0, 4095);
+        }
         foreach (IconPlacement placement in arrangement.Icons.Values) placement.Monitor ??= "";
     }
 

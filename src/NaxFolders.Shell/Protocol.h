@@ -6,8 +6,8 @@
 namespace nax
 {
     constexpr unsigned int StateMagic = 0x4E414653; // "NAFS"
-    constexpr unsigned int StateVersion = 7;
-    constexpr int MaxOwners = 512;
+    constexpr unsigned int StateVersion = 8;
+    constexpr int MaxOwners = 4096;
     constexpr int MaxFences = 64;
     constexpr int TitleLength = 64;
     constexpr const wchar_t* StateMappingName = L"Local\\Naxterra.NaxFolders.Shell.State";
@@ -38,9 +38,15 @@ namespace nax
         unsigned int HeaderArgb;
         unsigned int TextArgb;
         wchar_t Title[TitleLength];
+        int ScrollRow;
+        int ItemCount;
+        int Columns;
+        int VisibleRows;
+        int SlotLeft;
+        int SlotTop;
     };
 
-    struct SharedOwner { unsigned long long Key; int Fence; };
+    struct SharedOwner { unsigned long long Key; int Fence; int Order; };
     struct SharedState
     {
         unsigned int Magic;
@@ -93,6 +99,7 @@ namespace nax
         DesktopActivity = 13,
         DragProfile = 14,
         PositionsSnapshot = 15,
+        ScrollChanged = 16,
     };
 
     constexpr int MaxDraggedPoints = 1024;
@@ -110,7 +117,7 @@ namespace nax
         int ScreenY;
     };
 #pragma pack(pop)
-    static_assert(sizeof(SharedFence) == 168);
-    static_assert(sizeof(SharedOwner) == 12);
+    static_assert(sizeof(SharedFence) == 192);
+    static_assert(sizeof(SharedOwner) == 16);
     static_assert(sizeof(SharedState) == 80 + MaxFences * sizeof(SharedFence) + MaxOwners * sizeof(SharedOwner));
 }

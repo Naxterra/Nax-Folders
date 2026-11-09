@@ -26,7 +26,7 @@ public sealed record FenceGrid(int HeaderHeight, int CellWidth, int CellHeight, 
     /// <summary>The nearest grid line.</summary>
     private static int AlignNearest(int value, int origin, int cell) => origin + (int)Math.Round((value - origin) / (double)cell) * cell;
 
-    private (int Left, int Top) FirstSlot(PixelRect fence)
+    internal (int Left, int Top) FirstSlot(PixelRect fence)
     {
         int left = fence.Left + Padding + AnchorInset, top = Body(fence).Top + Padding / 2;
         return Origin is { } origin ? (AlignUp(left, origin.X, CellWidth), AlignUp(top, origin.Y, CellHeight)) : (left, top);
@@ -103,7 +103,7 @@ public sealed record FenceGrid(int HeaderHeight, int CellWidth, int CellHeight, 
 }
 
 /// <summary>A fence as the membership check sees it.</summary>
-public sealed record FenceArea(Guid FenceId, Guid TabId, PixelRect Rect, bool RolledUp, IReadOnlyList<string> Members);
+public sealed record FenceArea(Guid FenceId, Guid TabId, PixelRect Rect, bool RolledUp, IReadOnlyList<string> Members, int ScrollRow = 0);
 
 /// <summary>An item that moved into a fence at a slot, or out of all fences (target null).</summary>
 public sealed record MembershipChange(string ItemId, Guid? FenceId, Guid? TabId, int Index);
@@ -151,7 +151,7 @@ public static class FenceMembership
             if (target is not null)
             {
                 // SlotAt takes the icon anchor. Adding half a cell here a second time selected the following column.
-                int slot = grid.SlotAt(target.Rect, position.X, position.Y, target.Members.Count);
+                int slot = FenceViewport.Create(grid, target.Rect, target.Members.Count, target.ScrollRow).SlotAt(grid, position.X, position.Y);
                 int oldSlot = current is null ? -1 : current.Members.ToList().FindIndex(member => string.Equals(member, id, StringComparison.OrdinalIgnoreCase));
                 if (!ReferenceEquals(target, current) || oldSlot != slot)
                     changes.Add(new MembershipChange(id, target.FenceId, target.TabId, slot));

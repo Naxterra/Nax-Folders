@@ -80,9 +80,10 @@ internal sealed class DesktopIcons
     /// checked by name; only when the desktop changed since then are all items gone through. Icons that are no longer on
     /// the desktop are skipped.
     /// </summary>
-    public void Move(IReadOnlyDictionary<string, (int X, int Y)> targets, bool batchPaints = true)
+    public bool Move(IReadOnlyDictionary<string, (int X, int Y)> targets, bool batchPaints = true, Func<bool>? stillCurrent = null)
     {
-        if (targets.Count == 0) return;
+        if (targets.Count == 0) return true;
+        if (stillCurrent?.Invoke() == false) return false;
         IFolderView view = View();
         using var paintBatch = batchPaints ? new DesktopPaintBatch() : null;
         var pidls = new List<IntPtr>();
@@ -121,7 +122,10 @@ internal sealed class DesktopIcons
                     }
                 }
             }
-            if (pidls.Count > 0) view.SelectAndPositionItems((uint)pidls.Count, pidls.ToArray(), points.ToArray(), SVSI_POSITIONITEM);
+            // PIDL lookups can pump messages. A newer drag, scroll or layout edit invalidates the old transaction.
+            if (stillCurrent?.Invoke() == false) return false;
+            if (pidls.Count > 0) Marshal.ThrowExceptionForHR(view.SelectAndPositionItems((uint)pidls.Count, pidls.ToArray(), points.ToArray(), SVSI_POSITIONITEM));
+            return true;
         }
         finally
         {

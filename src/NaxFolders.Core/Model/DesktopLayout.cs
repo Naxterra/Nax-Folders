@@ -144,6 +144,7 @@ public sealed class FencePlacement
     public double Width { get; set; } = 320;
     public double Height { get; set; } = 220;
     public bool RolledUp { get; set; }
+    public int ScrollRow { get; set; }
 
     public FencePlacement Clone() => (FencePlacement)MemberwiseClone();
 }

@@ -316,6 +316,13 @@ internal sealed class DesktopController
                 _dragGeneration++;
                 MoveFence(fence, rect);
                 break;
+            case ShellEventKind.ScrollChanged when fence is not null && e.Top == _moduleInstance:
+                _dragGeneration++;
+                if (Current.Fences.TryGetValue(fence.Id, out FencePlacement? scrolled)) scrolled.ScrollRow = Math.Clamp(e.Left, 0, 4095);
+                Publish();
+                ScheduleSave();
+                Restart(_syncTimer);
+                break;
             case ShellEventKind.HeaderDoubleClick when fence is not null:
                 ToggleRoll(fence);
                 break;
@@ -456,6 +463,7 @@ internal sealed class DesktopController
     /// <summary>Records the state for undo, applies a change, then saves, republishes and lines the icons up again.</summary>
     private void Change(Action mutate, bool undoable = true)
     {
+        _dragGeneration++;
         if (undoable) _history.Record(LayoutJson.Serialize(_layout));
         mutate();
         EnsureFencePlacements();
@@ -541,7 +549,7 @@ internal sealed class DesktopController
     private FenceGrid Grid(DesktopSnapshot snapshot)
     {
         // Explorer's grid origin is read only while Explorer aligns icons to it; then every icon lies on it.
-        (int X, int Y)? origin = snapshot.AlignToGrid ? FenceGrid.OriginOf(snapshot.Positions.Values, snapshot.CellWidth, snapshot.CellHeight) : null;
+        (int X, int Y)? origin = snapshot.AlignToGrid ? FenceGrid.OriginOf(snapshot.Positions.Values.Where(point => !FenceViewport.IsParked(point)), snapshot.CellWidth, snapshot.CellHeight) : null;
         return new((int)Math.Round(HeaderDip * Primary.Scale), snapshot.CellWidth, snapshot.CellHeight, (int)Math.Round(PaddingDip * Primary.Scale), origin, snapshot.AnchorInset);
     }
 
@@ -573,6 +581,8 @@ internal sealed class DesktopController
         {
             if (!Current.Fences.TryGetValue(fence.Id, out FencePlacement? placement)) continue;
             PixelRect rect = ToPixels(placement);
+            List<string> members = ItemsTab(fence).Items.Where(id => present?.ContainsKey(id) == true).ToList();
+            FenceViewport? viewport = _snapshot is { } snapshot ? FenceViewport.Create(Grid(snapshot), rect, members.Count, placement.ScrollRow) : null;
             var color = (System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(fence.Color);
             if (_layout.Settings.OledMode) color = System.Windows.Media.Color.FromRgb((byte)Math.Min(32, (int)color.R), (byte)Math.Min(32, (int)color.G), (byte)Math.Min(32, (int)color.B));
             bool light = (0.299 * color.R + 0.587 * color.G + 0.114 * color.B) / 255 > 0.6;
@@ -590,23 +600,30 @@ internal sealed class DesktopController
                 HeaderArgb = light ? 0x30000000u : 0x40000000u,
                 TextArgb = _layout.Settings.OledMode ? 0xFFB8BEC8u : light ? 0xFF1E1E24u : 0xFFFFFFFFu,
                 Title = TitleOf(fence),
+                ScrollRow = viewport?.FirstRow ?? 0,
+                ItemCount = members.Count,
+                Columns = viewport?.Columns ?? 1,
+                VisibleRows = viewport?.Rows ?? 1,
+                SlotLeft = viewport?.Left ?? rect.Left,
+                SlotTop = viewport?.Top ?? rect.Top,
             });
             _published.Add(fence.Id);
-            foreach (string member in ItemsTab(fence).Items)
+            int order = 0;
+            foreach (string member in members)
                 if (present is not null && present.TryGetValue(member, out string? canonical))
                 {
                     ulong key = ItemIdentity.Key(canonical);
-                    if (ownedKeys.Add(key)) owners.Add(new SharedOwner { Key = key, Fence = fences.Count - 1 });
+                    if (ownedKeys.Add(key)) owners.Add(new SharedOwner { Key = key, Fence = fences.Count - 1, Order = order++ });
                 }
         }
         _publishedGrid = CurrentShellGrid();
         _bridge.Publish((int)Math.Round(HeaderDip * Primary.Scale), (int)Math.Round(FontDip * Primary.Scale), _hiddenAll, fences, _publishedGrid, _presentationOpacity, _diagnostic, owners);
     }
 
-    /// <summary>Explorer's grid as the module needs it, or null while Explorer does not align icons to a grid.</summary>
+    /// <summary>Cell metrics are needed for scrolling even when Explorer's alignment setting is off.</summary>
     private ShellGrid? CurrentShellGrid() =>
-        _snapshot is { AlignToGrid: true } snapshot && Grid(snapshot) is { Origin: { } origin } grid
-            ? new ShellGrid(origin.X, origin.Y, grid.CellWidth, grid.CellHeight, grid.Padding, grid.AnchorInset)
+        _snapshot is { } snapshot && Grid(snapshot) is { } grid
+            ? new ShellGrid(grid.Origin?.X ?? 0, grid.Origin?.Y ?? 0, grid.CellWidth, grid.CellHeight, grid.Padding, grid.AnchorInset, snapshot.AlignToGrid)
             : null;
 
     private static string TitleOf(Fence fence)
@@ -713,11 +730,8 @@ internal sealed class DesktopController
             if (targets.Count > 0)
             {
                 long moveStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-                await _worker.Run(() =>
-                {
-                    _icons.Move(targets);
-                    return true;
-                });
+                bool applied = await _worker.Run(() => _icons.Move(targets, stillCurrent: () => generation == System.Threading.Volatile.Read(ref _dragGeneration)));
+                if (!applied || generation != _dragGeneration) { _syncAgain = true; return; }
                 // Remember where these icons are now, so the next reading does not take this move for one by the user.
                 var positions = new Dictionary<string, (int X, int Y)>(snapshot.Positions, StringComparer.OrdinalIgnoreCase);
                 foreach (var (id, target) in targets) positions[id] = target;
@@ -806,14 +820,15 @@ internal sealed class DesktopController
             {
                 FencePlacement placement = Current.Fences[fence.Id];
                 FenceTab tab = ItemsTab(fence);
-                return new FenceArea(fence.Id, tab.Id, ToPixels(placement), placement.RolledUp && _hoverExpandedFence != fence.Id && !_revealedDuringDrag.Contains(fence.Id), tab.Items.Where(present.Contains).ToList());
+                return new FenceArea(fence.Id, tab.Id, ToPixels(placement), placement.RolledUp && _hoverExpandedFence != fence.Id && !_revealedDuringDrag.Contains(fence.Id), tab.Items.Where(present.Contains).ToList(), placement.ScrollRow);
             })
             .ToList();
 
-    /// <summary>Collects the slot of every fence member that is not in it yet, and grows fences that are too short.</summary>
+    /// <summary>Places visible rows and keeps at least one complete icon row inside each fence.</summary>
     private bool PlaceMembers(DesktopSnapshot snapshot, FenceGrid grid, ISet<string> present, Dictionary<string, (int X, int Y)> targets)
     {
         bool grown = false;
+        int ownerIndex = 0;
         foreach (Fence fence in _layout.Fences)
         {
             if (!Current.Fences.TryGetValue(fence.Id, out FencePlacement? placement)) continue;
@@ -822,6 +837,7 @@ internal sealed class DesktopController
             // Fences from before the grid was known, or from another monitor setup, snap to Explorer's grid once. The result
             // is compared after the placement was clamped to its monitor, so a fence that cannot snap stays as it is.
             FencePlacement snapped = FromPixels(grid.Snap(rect, WorkAreaPixels(rect)), placement.RolledUp);
+            snapped.ScrollRow = placement.ScrollRow;
             if (ToPixels(snapped) != rect)
             {
                 Current.Fences[fence.Id] = snapped;
@@ -829,24 +845,23 @@ internal sealed class DesktopController
                 rect = ToPixels(placement);
                 grown = true;
             }
-            int needed = grid.HeightFor(rect, members.Count);
-            if (needed > rect.Height && !placement.RolledUp)
+            FenceViewport viewport = FenceViewport.Create(grid, rect, members.Count, placement.ScrollRow);
+            int minimumHeight = viewport.Top - rect.Top + grid.CellHeight + grid.Padding / 2;
+            if (rect.Height < minimumHeight)
             {
                 MonitorInfo monitor = MonitorSetup.Resolve(_monitors, placement.Monitor);
-                FencePlacement taller = placement.Clone();
-                taller.Height = needed / monitor.Scale;
-                if (rect.Bottom == WorkAreaPixels(rect).Bottom) taller.Y -= taller.Height - placement.Height;
-                Current.Fences[fence.Id] = MonitorSetup.ClampFence(taller, monitor);
-                rect = ToPixels(Current.Fences[fence.Id]);
+                FencePlacement minimum = placement.Clone();
+                minimum.Height = minimumHeight / monitor.Scale;
+                if (rect.Bottom == WorkAreaPixels(rect).Bottom) minimum.Y -= minimum.Height - placement.Height;
+                placement = MonitorSetup.ClampFence(minimum, monitor);
+                Current.Fences[fence.Id] = placement; rect = ToPixels(placement);
+                viewport = FenceViewport.Create(grid, rect, members.Count, placement.ScrollRow);
                 grown = true;
             }
-            IReadOnlyList<(int X, int Y)> slots = grid.Slots(rect, members.Count);
-            // When a fence cannot grow any further, members beyond its last row share its last slot instead of leaving it.
-            int rows = Math.Max(1, (grid.Body(rect).Height - grid.Padding / 2) / grid.CellHeight);
-            int capacity = Math.Max(1, rows * grid.Columns(rect));
+            if (placement.ScrollRow != viewport.FirstRow) { placement.ScrollRow = viewport.FirstRow; grown = true; }
             for (int index = 0; index < members.Count; index++)
             {
-                (int X, int Y) slot = slots[Math.Min(index, capacity - 1)];
+                (int X, int Y) slot = viewport.Position(grid, index, ownerIndex++);
                 if (snapshot.Positions[members[index]] != slot) targets[members[index]] = slot;
             }
         }
@@ -863,7 +878,7 @@ internal sealed class DesktopController
         List<PixelRect> fenceRects = Current.Fences.Values.Select(ToPixels).ToList();
         var strangers = snapshot.Positions
             .Where(pair => !inFences.Contains(pair.Key) && !targets.ContainsKey(pair.Key)
-                && fenceRects.Any(rect => rect.Contains(pair.Value.X - grid.AnchorInset + grid.CellWidth / 2, pair.Value.Y + grid.CellHeight / 2)))
+                && (FenceViewport.IsParked(pair.Value) || fenceRects.Any(rect => rect.Contains(pair.Value.X - grid.AnchorInset + grid.CellWidth / 2, pair.Value.Y + grid.CellHeight / 2))))
             .Select(pair => pair.Key)
             .ToList();
         if (strangers.Count == 0) return;
@@ -885,7 +900,9 @@ internal sealed class DesktopController
     private void MoveFence(Fence fence, PixelRect rect) => Change(() =>
     {
         bool rolled = Current.Fences.TryGetValue(fence.Id, out FencePlacement? placement) && placement.RolledUp;
+        int scrollRow = placement?.ScrollRow ?? 0;
         Current.Fences[fence.Id] = FromPixels(SnapToGrid(rect), rolled);
+        Current.Fences[fence.Id].ScrollRow = scrollRow;
     });
 
     private void ToggleRoll(Fence fence) => Change(() =>

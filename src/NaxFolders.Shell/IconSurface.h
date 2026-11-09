@@ -5,6 +5,7 @@
 #include <vector>
 #include <string>
 #include <cstring>
+#include <functional>
 
 namespace nax
 {
@@ -239,7 +240,7 @@ namespace nax
             Present(dc);
         }
 
-        void BlendIcons(HDC target, BYTE opacity = 255, const RECT* region = nullptr, POINT offset = {})
+        void BlendIcons(HDC target, BYTE opacity = 255, const RECT* region = nullptr, POINT offset = {}, const std::function<bool(int)>& include = {})
         {
             if (opacity == 0) return;
             int saved = SaveDC(target);
@@ -248,6 +249,7 @@ namespace nax
             for (const Slot& slot : slots_)
             {
                 if (slot.Hidden) continue;
+                if (include && !include(slot.Index)) continue;
                 RECT overlap = {};
                 if (region && !IntersectRect(&overlap, region, &slot.Rect)) continue;
                 auto& icon = icons_.at(slot.Id);

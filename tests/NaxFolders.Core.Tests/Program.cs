@@ -14,6 +14,7 @@ RegressionTests.AddTo(tests);
 DropRegressionTests.AddTo(tests);
 CategoryAndOledTests.AddTo(tests);
 SnapshotTests.AddTo(tests);
+ViewportTests.AddTo(tests);
 
 int failures = 0;
 foreach (var (file, name, scenario, body) in tests)

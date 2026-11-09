@@ -31,7 +31,7 @@ public static class Program
         }
         if (!owner)
         {
-            if (args.Contains("--self-test-redraw") || args.Contains("--self-test-desktop-drag")) return 2;
+            if (args.Contains("--self-test-redraw") || args.Contains("--self-test-desktop-drag") || args.Contains("--self-test-recovery")) return 2;
             if (args.Contains(ExitArgument)) return SignalAndWaitForExit(instance) ? 0 : 1;
             return Signal(ShowEventName) ? 0 : 1;
         }
@@ -44,8 +44,11 @@ public static class Program
         try
         {
             int dragDiagnostic = Array.IndexOf(args, "--self-test-desktop-drag");
+            int recoveryDiagnostic = Array.IndexOf(args, "--self-test-recovery");
+            if (recoveryDiagnostic >= 0)
+                return recoveryDiagnostic + 1 < args.Length ? Diagnostics.DesktopDragSelfTest.RestoreAfterExit(Path.GetFullPath(args[recoveryDiagnostic + 1])) : 2;
             if (dragDiagnostic >= 0)
-                return dragDiagnostic + 1 < args.Length ? Diagnostics.DesktopDragSelfTest.Run(Path.GetFullPath(args[dragDiagnostic + 1]), args.Contains("--visual-drag-check")) : 2;
+                return dragDiagnostic + 1 < args.Length ? Diagnostics.DesktopDragSelfTest.Run(Path.GetFullPath(args[dragDiagnostic + 1]), args.Contains("--visual-drag-check"), args.Contains("--scroll-check"), args.Contains("--exit-while-scrolled")) : 2;
             int diagnostic = Array.IndexOf(args, "--self-test-redraw");
             if (diagnostic >= 0)
                 return diagnostic + 1 < args.Length ? Diagnostics.RedrawSelfTest.Run(Path.GetFullPath(args[diagnostic + 1]), args.Contains("--self-test-hover"), args.Contains("--self-test-oled")) : 2;

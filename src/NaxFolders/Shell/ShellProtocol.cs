@@ -20,6 +20,12 @@ internal struct SharedFence
 
     [MarshalAs(UnmanagedType.ByValTStr, SizeConst = ShellProtocol.TitleLength)]
     public string Title;
+    public int ScrollRow;
+    public int ItemCount;
+    public int Columns;
+    public int VisibleRows;
+    public int SlotLeft;
+    public int SlotTop;
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
@@ -27,6 +33,7 @@ internal struct SharedOwner
 {
     public ulong Key;
     public int Fence;
+    public int Order;
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
@@ -77,6 +84,7 @@ internal enum ShellEventKind
     DesktopActivity = 13,
     DragProfile = 14,
     PositionsSnapshot = 15,
+    ScrollChanged = 16,
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
@@ -95,8 +103,8 @@ internal struct ShellEvent
 internal static class ShellProtocol
 {
     public const uint StateMagic = 0x4E414653;
-    public const uint StateVersion = 7;
-    public const int MaxOwners = 512;
+    public const uint StateVersion = 8;
+    public const int MaxOwners = 4096;
     public const int MaxFences = 64;
     public const int TitleLength = 64;
     public const string StateMappingName = @"Local\Naxterra.NaxFolders.Shell.State";
@@ -113,5 +121,5 @@ internal static class ShellProtocol
     public const string HookProcName = "NaxFoldersHookProc";
 
     /// <summary>The size the C++ side expects; checked at start so a mismatch never reaches Explorer.</summary>
-    public const int StateSize = 80 + MaxFences * (10 * 4 + TitleLength * 2) + MaxOwners * 12;
+    public const int StateSize = 80 + MaxFences * (16 * 4 + TitleLength * 2) + MaxOwners * 16;
 }

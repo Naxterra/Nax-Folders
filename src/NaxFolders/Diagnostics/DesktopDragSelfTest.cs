@@ -30,10 +30,11 @@ internal static class DesktopDragSelfTest
             MovedItems = Values[7].X, NotifyMs = Values[7].Y / 1000.0,
             PreviewError = Values[8].X, PreviewWidth = Values[8].Y, PreviewHeight = Values[9].X, PreviewIconic = Values[9].Y,
             PaintBatches = Values[10].X, SuppressedPaints = Values[10].Y, RepaintMessage = Values[11].X, StateMessage = Values[11].Y,
-            Replays = Values[12].X, TotalReplayMs = Values[12].Y / 1000.0, MaxReplayMs = Values[13].X / 1000.0, FastReplays = Values[13].Y };
+            Replays = Values[12].X, TotalReplayMs = Values[12].Y / 1000.0, MaxReplayMs = Values[13].X / 1000.0, FastReplays = Values[13].Y,
+            NestedPaints = Values[14].X, MaxDrawDepth = Values[14].Y };
     }
 
-    public static int Run(string folder, bool visual)
+    public static int Run(string folder, bool visual, bool scroll = false, bool exitWhileScrolled = false)
     {
         if (Directory.Exists(folder)) return 2;
         Directory.CreateDirectory(folder);
@@ -61,9 +62,13 @@ internal static class DesktopDragSelfTest
             IntPtr list = ExplorerWindows.FindIconList();
             uint command = Win32.RegisterWindowMessage(ShellProtocol.DiagnosticDragMessage);
             RedrawSelfTest.DesktopPreview? preview = null;
+            void CheckCancellation()
+            {
+                if (File.Exists(Path.Combine(folder, "cancel.txt"))) throw new OperationCanceledException("Desktop verification was cancelled.");
+            }
             controller.DiagnosticEvent += (e, points) =>
             {
-                if (e.Kind == ShellEventKind.DragProfile && points.Count >= 14) pending?.TrySetResult(new Profile(e, points));
+                if (e.Kind == ShellEventKind.DragProfile && points.Count >= 15) pending?.TrySetResult(new Profile(e, points));
             };
             void Send(int operation, int index = 0, int x = 0, int y = 0)
             {
@@ -82,6 +87,26 @@ internal static class DesktopDragSelfTest
                 for (int attempt = 0; attempt < 200 && !controller.DiagnosticReady; attempt++) await Task.Delay(50);
                 if (!controller.DiagnosticReady) throw new InvalidOperationException("The real desktop controller did not finish syncing.");
             }
+            async Task CheckViewport(string name)
+            {
+                SharedState state = ReadState();
+                DesktopSnapshot actual = await worker.Run(icons.Read);
+                var byKey = actual.Positions.ToDictionary(pair => ItemIdentity.Key(pair.Key), pair => pair.Value);
+                var grid = new FenceGrid(state.HeaderHeight, state.CellWidth, state.CellHeight, state.Padding,
+                    state.AlignToGrid != 0 ? (state.GridOriginX, state.GridOriginY) : null, state.AnchorInset);
+                for (int i = 0; i < state.OwnerCount; i++)
+                {
+                    SharedOwner owner = state.Owners[i]; SharedFence fence = state.Fences[owner.Fence];
+                    var view = new FenceViewport(fence.SlotLeft, fence.SlotTop, fence.Columns, fence.VisibleRows, fence.ItemCount, fence.ScrollRow);
+                    var expected = view.Position(grid, owner.Order, i);
+                    if (!byKey.TryGetValue(owner.Key, out var position) || position != expected)
+                        throw new InvalidOperationException($"{name}: real icon {i} is at {position}, expected {expected}.");
+                    if (view.IsVisible(owner.Order) && (position.Y < fence.Top + state.HeaderHeight || position.Y + state.CellHeight > fence.Bottom))
+                        throw new InvalidOperationException($"{name}: a visible icon cell leaves its viewport.");
+                }
+                File.WriteAllText(Path.Combine(folder, "viewport-positions.json"), JsonSerializer.Serialize(actual.Positions));
+                lines.Add($"DesktopDragSelfTest::{name} | Every actual Explorer member matches its visible row or unique offscreen position. | PASS");
+            }
             async Task<PixelRect> Move(int index, string name, int dx, int dy)
             {
                 SharedState state = ReadState();
@@ -93,6 +118,7 @@ internal static class DesktopDragSelfTest
                 var delivery = new List<double>();
                 for (int step = 1; step <= 120; step++)
                 {
+                    CheckCancellation();
                     long start = Stopwatch.GetTimestamp();
                     Send(2, index, x + dx * step / 120, y + dy * step / 120);
                     delivery.Add(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
@@ -117,11 +143,11 @@ internal static class DesktopDragSelfTest
                 try { await Task.Delay(1200); await WaitReady(); }
                 finally { probeCancellation.Cancel(); await probe; }
                 Profile profile = await ReadProfile();
-                if (profile.Values.Count > 14)
+                if (profile.Values.Count > 15)
                 {
                     using var explorer = Process.GetProcessesByName("explorer").Single();
                     var modules = explorer.Modules.Cast<ProcessModule>().ToArray();
-                    File.WriteAllLines(Path.Combine(folder, "paint-stack.txt"), profile.Values.Skip(14).Select(p =>
+                    File.WriteAllLines(Path.Combine(folder, "paint-stack.txt"), profile.Values.Skip(15).Select(p =>
                     {
                         long address = unchecked((long)(((ulong)(uint)p.Y << 32) | (uint)p.X));
                         ProcessModule? module = modules.FirstOrDefault(m => address >= m.BaseAddress.ToInt64() && address - m.BaseAddress.ToInt64() < m.ModuleMemorySize);
@@ -144,6 +170,7 @@ internal static class DesktopDragSelfTest
                     throw new InvalidOperationException($"{name} stalled the desktop longer than 250 ms; see metrics.json.");
                 if (profile.Values[8].X != 0) throw new InvalidOperationException($"The native preview failed for {name}: Win32 error {profile.Values[8].X}.");
                 lines.Add($"DesktopDragSelfTest::{name} | Actual Explorer fence and production controller committed {dx},{dy}; drop and post-drop responses stayed below 250 ms. | PASS");
+                if (scroll) await CheckViewport(name + " viewport");
                 return committed;
             }
             try
@@ -151,6 +178,22 @@ internal static class DesktopDragSelfTest
                 if (list == IntPtr.Zero) throw new InvalidOperationException("Explorer's desktop is unavailable.");
                 original = await worker.Run(icons.Read);
                 File.WriteAllText(Path.Combine(folder, "original-positions.json"), JsonSerializer.Serialize(original.Positions.ToDictionary(pair => pair.Key, pair => new[] { pair.Value.X, pair.Value.Y })));
+                string probeId = original.Positions.Keys.First();
+                int generationChecks = 0;
+                bool staleApplied = await worker.Run(() => icons.Move(new Dictionary<string, (int X, int Y)> { [probeId] = (23, 47) },
+                    stillCurrent: () => ++generationChecks == 1));
+                DesktopSnapshot afterStale = await worker.Run(icons.Read);
+                if (staleApplied || afterStale.Positions[probeId] != original.Positions[probeId]) throw new InvalidOperationException("An obsolete positioning transaction changed a desktop icon.");
+                lines.Add("DesktopDragSelfTest::obsolete_position_transaction | A generation change during real shell identity lookup prevents the stale move. | PASS");
+                if (scroll)
+                {
+                    Fence target = layout.Fences.First(f => f.Tabs.Any(t => t.Items.Count(original.Positions.ContainsKey) >= 8));
+                    FencePlacement placement = layout.Arrangements[layout.LastSetup].Fences[target.Id];
+                    MonitorInfo monitor = Monitors.Enumerate().First(m => m.Key == placement.Monitor);
+                    placement.Height = (32 * monitor.Scale + original.CellHeight * 2 + 12) / monitor.Scale;
+                    placement.ScrollRow = 0;
+                    File.WriteAllText(scratch, LayoutJson.Serialize(layout));
+                }
                 controller.Start();
                 await WaitReady();
                 SharedState initial = ReadState();
@@ -163,6 +206,42 @@ internal static class DesktopDragSelfTest
                 });
                 File.AppendAllText(Path.Combine(folder, "ui-batch-probe.txt"), Environment.NewLine + workerProbe);
                 if (initial.ControllerProcessId != Environment.ProcessId || initial.DiagnosticMode != 1) throw new InvalidOperationException("The isolated controller does not own the diagnostic state.");
+                if (scroll)
+                {
+                    await CheckViewport("initial overflow");
+                    int scroller = Array.FindIndex(initial.Fences, 0, initial.Count, f => f.ItemCount > f.Columns * f.VisibleRows);
+                    if (scroller < 0) throw new InvalidOperationException("The test did not produce overflow.");
+                    for (int cycle = 0; cycle < 4; cycle++)
+                    {
+                        Send(7, scroller, cycle % 2 == 0 ? 4095 : 0); await Task.Delay(350); await WaitReady();
+                        await CheckViewport($"scroll cycle {cycle}");
+                    }
+                    SharedFence wheeled = ReadState().Fences[scroller];
+                    Send(8, scroller, wheeled.Left + 20, wheeled.Top + initial.HeaderHeight + 20);
+                    await Task.Delay(350); await WaitReady();
+                    if (ReadState().Fences[scroller].ScrollRow == 0) throw new InvalidOperationException("The native wheel path did not scroll.");
+                    await CheckViewport("wheel scroll");
+                    Send(7, scroller, 4095); await Task.Delay(350); await WaitReady();
+                    if (exitWhileScrolled)
+                    {
+                        await CheckViewport("before controller exit");
+                        File.WriteAllText(Path.Combine(folder, "controller-exit-ready.txt"), "The controller will exit without Shutdown; verify native process-exit recovery before restoring positions.");
+                        Environment.Exit(23);
+                    }
+                }
+                if (visual)
+                {
+                    // Observe the compositor while ordinary WM_PAINT handles every move and drop. PrintWindow would
+                    // create an extra full paint and can conceal defects in partial or re-entrant desktop paints.
+                    var origin = new Win32.POINT(); Win32.ClientToScreen(list, ref origin);
+                    var monitor = Monitors.Enumerate().First(m => m.Primary);
+                    preview = new RedrawSelfTest.DesktopPreview(list, new PixelRect(monitor.WorkLeft - origin.X,
+                        monitor.WorkTop - origin.Y, monitor.WorkLeft + monitor.WorkWidth - origin.X,
+                        monitor.WorkTop + monitor.WorkHeight - origin.Y));
+                    File.WriteAllText(Path.Combine(folder, "live-ready.txt"), "Observe the live desktop composition during all moves, without PrintWindow.");
+                    for (int wait = 0; wait < 480 && !File.Exists(Path.Combine(folder, "live-start.txt")); wait++) { CheckCancellation(); await Task.Delay(250); }
+                    if (!File.Exists(Path.Combine(folder, "live-start.txt"))) throw new InvalidOperationException("The live compositor observer was not started.");
+                }
                 for (int index = 0; index < initial.Count; index++)
                 {
                     SharedFence fence = initial.Fences[index];
@@ -193,8 +272,29 @@ internal static class DesktopDragSelfTest
                         lines.Add($"DesktopDragSelfTest::corner_{corner} | Both actual monitor work-area edges remain flush after controller sync. | PASS");
                     }
                 }
+                if (scroll)
+                {
+                    SharedFence before = ReadState().Fences[0];
+                    Send(9, 0, before.Right, before.Bottom);
+                    Send(2, 0, before.Right + initial.CellWidth, before.Bottom + initial.CellHeight);
+                    Send(3);
+                    await Task.Delay(400); await WaitReady();
+                    await CheckViewport("resize clamps and reflows content");
+                    SharedFence larger = ReadState().Fences[0];
+                    Send(9, 0, larger.Right, larger.Bottom);
+                    Send(2, 0, larger.Right, larger.Top + initial.HeaderHeight + 5);
+                    Send(3);
+                    await Task.Delay(400); await WaitReady();
+                    await CheckViewport("minimum viewport holds a complete row");
+                    Send(7, 0, 4095); await Task.Delay(350); await WaitReady();
+                    await CheckViewport("bottom after resize");
+                }
                 if (visual && initial.Count > 0)
                 {
+                    File.WriteAllText(Path.Combine(folder, "desktop-final-ready.txt"), "Inspect the ordinary desktop compositor after all drops; no PrintWindow was used.");
+                    for (int wait = 0; wait < 480 && !File.Exists(Path.Combine(folder, "desktop-final-pass.txt")); wait++) { CheckCancellation(); await Task.Delay(250); }
+                    if (!File.Exists(Path.Combine(folder, "desktop-final-pass.txt")) || File.ReadAllText(Path.Combine(folder, "desktop-final-pass.txt")).Trim() != "PASS")
+                        throw new InvalidOperationException("The ordinary desktop compositor was not visually verified.");
                     int index = Array.FindIndex(initial.Fences, 0, initial.Count, fence => fence.Title is "Apps" or "Games" or "Spiele");
                     index = Math.Max(0, index);
                     SharedFence fence = ReadState().Fences[index];
@@ -203,10 +303,11 @@ internal static class DesktopDragSelfTest
                     Profile active = await ReadProfile();
                     if (active.Ghost == IntPtr.Zero || !IsWindowVisible(active.Ghost)) throw new InvalidOperationException("The actual native preview window is not visible.");
                     var rect = new PixelRect(fence.Left, fence.Top, fence.Right, fence.Bottom);
+                    preview?.Dispose();
                     preview = new RedrawSelfTest.DesktopPreview(list, rect);
                     preview.ShowNativePreview(active.Ghost, rect.Width, rect.Height);
                     File.WriteAllText(Path.Combine(folder, "visual-ready.txt"), "Inspect the DWM thumbnail of the real native desktop drag window.");
-                    for (int wait = 0; wait < 240 && !File.Exists(Path.Combine(folder, "visual-pass.txt")); wait++) await Task.Delay(250);
+                    for (int wait = 0; wait < 480 && !File.Exists(Path.Combine(folder, "visual-pass.txt")); wait++) { CheckCancellation(); await Task.Delay(250); }
                     if (!File.Exists(Path.Combine(folder, "visual-pass.txt")) || File.ReadAllText(Path.Combine(folder, "visual-pass.txt")).Trim() != "PASS") throw new InvalidOperationException("The actual native drag preview was not visually verified.");
                     Send(4);
                     lines.Add("DesktopDragSelfTest::native_preview | DWM thumbnail of the real Explorer-hosted drag preview inspected. | PASS");
@@ -220,6 +321,11 @@ internal static class DesktopDragSelfTest
                 {
                     preview?.Dispose();
                     controller.Shutdown();
+                    await Task.Delay(300);
+                    DesktopSnapshot detached = await worker.Run(icons.Read);
+                    bool unparked = !detached.Positions.Values.Any(FenceViewport.IsParked);
+                    if (!unparked) exit = 1;
+                    lines.Add("DesktopDragSelfTest::detach_unparks_overflow | Detaching the module returned every offscreen icon before manual position restoration. | " + (unparked ? "PASS" : "FAIL"));
                     if (original is not null)
                     {
                         await worker.Run(() => { icons.Move(original.Positions); return true; });
@@ -240,6 +346,46 @@ internal static class DesktopDragSelfTest
         };
         app.Run();
         return exit;
+    }
+
+    public static int RestoreAfterExit(string folder)
+    {
+        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        app.Startup += async (_, _) =>
+        {
+            int exit = 0; var lines = new List<string>();
+            using var worker = new ShellWorker(); var icons = new DesktopIcons();
+            var saved = JsonSerializer.Deserialize<Dictionary<string, int[]>>(File.ReadAllText(Path.Combine(folder, "original-positions.json")))!;
+            var positions = saved.ToDictionary(p => p.Key, p => (X: p.Value[0], Y: p.Value[1]));
+            try
+            {
+                await Task.Delay(800);
+                DesktopSnapshot recovered = await worker.Run(icons.Read);
+                bool visible = recovered.Positions.Count == positions.Count && !recovered.Positions.Values.Any(FenceViewport.IsParked);
+                lines.Add("DesktopDragSelfTest::controller_exit_unparks | Native process-exit recovery returned every offscreen icon without controller shutdown. | " + (visible ? "PASS" : "FAIL"));
+                if (!visible) exit = 1;
+            }
+            catch (Exception error) { exit = 1; lines.Add("Recovery probe failed: " + error); }
+            finally
+            {
+                try
+                {
+                    await worker.Run(() => icons.Move(positions));
+                    DesktopSnapshot restored = await worker.Run(icons.Read);
+                    bool exact = positions.All(p => restored.Positions.TryGetValue(p.Key, out var actual) && actual == p.Value);
+                    lines.Add("DesktopDragSelfTest::restore_after_controller_exit | Every original desktop position restored. | " + (exact ? "PASS" : "FAIL"));
+                    if (!exact) exit = 1;
+                    byte[] before = File.ReadAllBytes(Path.Combine(folder, "production-layout-backup.json"));
+                    bool unchanged = SHA256.HashData(before).SequenceEqual(SHA256.HashData(File.ReadAllBytes(Path.Combine(Log.DataFolder, "layout.json"))));
+                    lines.Add("DesktopDragSelfTest::production_layout | Production layout hash unchanged. | " + (unchanged ? "PASS" : "FAIL"));
+                    if (!unchanged) exit = 1;
+                }
+                catch (Exception error) { exit = 1; lines.Add("Position restoration failed: " + error); }
+                File.WriteAllLines(Path.Combine(folder, "recovery-results.txt"), lines);
+                app.Shutdown(exit);
+            }
+        };
+        return app.Run();
     }
 
     private static SharedState ReadState()

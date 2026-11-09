@@ -11,7 +11,7 @@ namespace NaxFolders.Shell;
 /// Connects Nax-Folders with its module inside Explorer: publishes the fences through shared memory, loads the module into
 /// the Explorer thread that owns the desktop icons, and turns the module's WM_COPYDATA messages into events.
 /// </summary>
-internal sealed record ShellGrid(int OriginX, int OriginY, int CellWidth, int CellHeight, int Padding, int AnchorInset = 0);
+internal sealed record ShellGrid(int OriginX, int OriginY, int CellWidth, int CellHeight, int Padding, int AnchorInset = 0, bool AlignToGrid = true);
 
 internal sealed class ExplorerBridge : IDisposable
 {
@@ -77,7 +77,7 @@ internal sealed class ExplorerBridge : IDisposable
             DiagnosticMode = diagnosticMode ? 1 : 0,
             HeaderHeight = headerHeight,
             FontHeight = fontHeight,
-            AlignToGrid = grid is null ? 0 : 1,
+            AlignToGrid = grid is { AlignToGrid: true } ? 1 : 0,
             GridOriginX = grid?.OriginX ?? 0,
             GridOriginY = grid?.OriginY ?? 0,
             CellWidth = grid?.CellWidth ?? 0,

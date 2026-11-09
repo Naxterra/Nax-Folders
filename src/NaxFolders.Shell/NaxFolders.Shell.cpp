@@ -16,6 +16,7 @@
 #include "IconSurface.h"
 #include "PreviewPacer.h"
 #include "EdgeSnapping.h"
+#include "Viewport.h"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "msimg32.lib")
@@ -57,7 +58,10 @@ namespace
     unsigned int g_instanceId;
     SharedState g_state;
     IconSurface g_icons;
+    std::unordered_map<int, unsigned long long> g_itemKeys;
     bool g_buffering;
+    bool g_replaying;
+    unsigned int g_drawDepth;
     bool g_renderBusy;
     int g_beginFrames, g_endFrames, g_bufferedFrames, g_lastDrawResult;
     int g_identityFailure;
@@ -92,7 +96,7 @@ namespace
     std::unique_ptr<ArgbSurface> g_dragIcons;
     bool g_needsWakePaint;
     struct Metric { int Count = 0; int MaxUs = 0; int TotalUs = 0; };
-    struct DragProfile { Metric Begin, Update, Preview, Paint, Commit, Replay; int DirectReplays = 0; int Identities = 0; int MaxPreviewGapUs = 0; LONGLONG LastPreview = 0; int EnumerateUs = 0; int PositionUs = 0; int MovedItems = 0; int NotifyUs = 0; int Batches = 0; int SuppressedPaints = 0; } g_profile;
+    struct DragProfile { Metric Begin, Update, Preview, Paint, Commit, Replay; int DirectReplays = 0; int Identities = 0; int MaxPreviewGapUs = 0; LONGLONG LastPreview = 0; int EnumerateUs = 0; int PositionUs = 0; int MovedItems = 0; int NotifyUs = 0; int Batches = 0; int SuppressedPaints = 0; int NestedPaints = 0; int MaxDrawDepth = 0; } g_profile;
     int g_previewError;
     bool g_committing;
     LONGLONG g_paintStarted;
@@ -110,6 +114,21 @@ namespace
     unsigned long long g_currentPaintSerial;
     unsigned long long g_composedPaintSerial;
     bool g_framePosted;
+    int g_scrollFence = -1, g_scrollGrab, g_wheelFence = -1, g_wheelRemainder;
+    unsigned long long IdentityKey(const wchar_t* value);
+    bool ScrollFence(int fence, int row);
+    void RevealItem(unsigned long long key);
+    UINT RevealItemMessage() { static UINT message = RegisterWindowMessageW(L"Naxterra.NaxFolders.Shell.RevealItem"); return message; }
+    void RestoreParkedIcons();
+    int OwnerOfKey(unsigned long long key);
+    int ItemOwner(int index)
+    {
+        auto found = g_itemKeys.find(index);
+        if (found != g_itemKeys.end()) return OwnerOfKey(found->second);
+        if (!(GetWindowLongPtrW(g_list, GWL_STYLE) & LVS_OWNERDATA))
+            return OwnerOfKey(static_cast<unsigned int>(SendMessageW(g_list, LVM_MAPINDEXTOID, index, 0)));
+        return -1;
+    }
     UINT FlushFrameMessage() { static UINT message = RegisterWindowMessageW(L"Naxterra.NaxFolders.Shell.FlushFrame"); return message; }
     void QueueFrame()
     {
@@ -228,7 +247,15 @@ namespace
                 g_state.PresentationOpacity = max(0, min(g_state.PresentationOpacity, 255));
                 g_state.AnchorInset = max(0, min(g_state.AnchorInset, 256));
                 g_state.FontHeight = max(10, min(g_state.FontHeight, 48));
-                for (int i = 0; i < g_state.Count; i++) g_state.Fences[i].Title[TitleLength - 1] = 0;
+                for (int i = 0; i < g_state.Count; i++)
+                {
+                    auto& fence = g_state.Fences[i];
+                    fence.Title[TitleLength - 1] = 0;
+                    fence.Columns = (std::clamp)(fence.Columns, 1, 4096);
+                    fence.VisibleRows = (std::clamp)(fence.VisibleRows, 1, 4096);
+                    fence.ItemCount = (std::clamp)(fence.ItemCount, 0, 4096);
+                    fence.ScrollRow = (std::clamp)(fence.ScrollRow, 0, MaximumScrollRow(fence));
+                }
                 ok = true;
             }
             UnmapViewOfFile(view);
@@ -351,6 +378,11 @@ namespace
             FillArgb(dc, shown, faded(fence.BodyArgb));
             FillArgb(dc, header, faded(fence.HeaderArgb));
             DrawTitle(dc, header, fence.Title, faded(fence.TextArgb));
+            if (!IsRolled(fence) && MaximumScrollRow(fence) > 0)
+            {
+                FillArgb(dc, ScrollTrack(fence, g_state.HeaderHeight), faded(0x30000000));
+                FillArgb(dc, ScrollThumb(fence, g_state.HeaderHeight), faded(0x90A0A8B0));
+            }
         }
     }
 
@@ -434,6 +466,11 @@ namespace
     bool IsItemHidden(int index)
     {
         if (g_state.PresentationOpacity == 0) return true;
+        if (int owner = ItemOwner(index); owner >= 0 && owner < g_state.Count)
+        {
+            const auto& fence = g_state.Fences[owner];
+            return (g_state.HiddenAll && !fence.KeepVisible) || IsRolled(fence) || (g_previewActive && owner == g_dragFence);
+        }
         if (!g_state.HiddenAll)
         {
             bool anyRolled = false;
@@ -478,6 +515,17 @@ namespace
             RECT header = HeaderRect(fence);
             if (IsShown(fence) && PtInRect(&header, point)) return i;
         }
+        return -1;
+    }
+
+    int ScrollbarAt(POINT point)
+    {
+        for (int i = g_state.Count - 1; i >= 0; i--)
+            if (IsShown(g_state.Fences[i]) && !IsRolled(g_state.Fences[i]) && MaximumScrollRow(g_state.Fences[i]) > 0)
+            {
+                RECT track = ScrollTrack(g_state.Fences[i], g_state.HeaderHeight);
+                if (PtInRect(&track, point)) return i;
+            }
         return -1;
     }
 
@@ -558,7 +606,12 @@ namespace
         std::string id;
         if (SendMessageW(g_list, LVM_GETITEMPOSITION, index, reinterpret_cast<LPARAM>(&actual)) &&
             SUCCEEDED(view->GetItemPosition(item, &confirmed)) && actual.x == confirmed.x && actual.y == confirmed.y)
+        {
             id.assign(reinterpret_cast<const char*>(item), ILGetSize(item));
+            PWSTR name = nullptr;
+            if (SUCCEEDED(SHGetNameFromIDList(item, SIGDN_DESKTOPABSOLUTEPARSING, &name)) && name) g_itemKeys[index] = IdentityKey(name);
+            CoTaskMemFree(name);
+        }
         if (id.empty()) g_identityFailure = 3;
         CoTaskMemFree(item);
         return id;
@@ -599,12 +652,32 @@ namespace
         if (message == WM_NOTIFY)
         {
             auto header = reinterpret_cast<NMHDR*>(lParam);
+            if (header->hwndFrom == g_list && header->code == LVN_ITEMCHANGED)
+            {
+                auto change = reinterpret_cast<NMLISTVIEW*>(lParam);
+                // Follow keyboard focus, not every newly selected item in a Ctrl+A selection batch.
+                if ((change->uChanged & LVIF_STATE) && (change->uNewState & LVIS_FOCUSED) && !(change->uOldState & LVIS_FOCUSED))
+                {
+                    auto key = g_itemKeys.find(change->iItem);
+                    if (key != g_itemKeys.end()) PostMessageW(g_list, RevealItemMessage(), static_cast<WPARAM>(key->second), 0);
+                }
+            }
             if (header->hwndFrom == g_list && header->code == NM_CUSTOMDRAW)
             {
-                if (g_renderBusy) return DefSubclassProc(hwnd, message, wParam, lParam);
                 auto draw = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
                 if (draw->nmcd.dwDrawStage == CDDS_PREPAINT)
                 {
+                    // Explorer can pump another complete paint while its owner handles a notification or a shell
+                    // query. Both passes use the same retained surface. Only the outer pass may prepare/compose it:
+                    // completing a nested pass would otherwise consume the outer pass's post-paint notification.
+                    if (g_drawDepth)
+                    {
+                        g_drawDepth++;
+                        g_profile.NestedPaints++;
+                        g_profile.MaxDrawDepth = max(g_profile.MaxDrawDepth, static_cast<int>(g_drawDepth));
+                        LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+                        return result | CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+                    }
                     bool samePaint = g_currentPaintSerial && g_currentPaintSerial == g_composedPaintSerial;
                     if (g_layered && g_currentListMessage == WM_PAINT && !g_needsWakePaint &&
                         (samePaint || (!g_forceFrame && g_lastFrame && Ticks() - g_lastFrame < Frequency() / 60)))
@@ -614,31 +687,56 @@ namespace
                         Record(g_profile.Replay, replay);
                         if (presented)
                         {
-                        if (g_icons.LastPresentCached) g_profile.DirectReplays++;
-                        // A single list WM_PAINT can perform an entire custom-draw pass for every queued item update.
-                        // Replay the composed bitmap for those nested passes, then request one final real composition.
-                        g_buffering = false;
-                        if (!g_framePending) { g_framePending = true; SetTimer(g_list, FrameTimer, 17, nullptr); }
-                        return CDRF_SKIPDEFAULT;
+                            if (g_icons.LastPresentCached) g_profile.DirectReplays++;
+                            // Retain Explorer's control-level drawing lifecycle even when the pixels are cached.
+                            // SKIPDEFAULT belongs to ITEMPREPAINT; skipping the entire control omits its completion
+                            // and can leave the desktop's transparent target with icons but no fence backgrounds.
+                            g_buffering = false; g_replaying = true; g_drawDepth = 1;
+                            if (!g_framePending) { g_framePending = true; SetTimer(g_list, FrameTimer, 17, nullptr); }
+                            LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+                            return result | CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
                         }
                     }
                     if (g_state.DiagnosticMode && g_drag == DragMode::None && !g_committing && g_profile.Paint.Count > 2 && !g_paintStackCount)
                     { g_paintStackCount = CaptureStackBackTrace(0, 32, g_paintStack, nullptr); g_stackListMessage = g_currentListMessage; }
                     g_paintStarted = g_drag != DragMode::None || g_committing || g_state.DiagnosticMode ? Ticks() : 0;
                     g_beginFrames++;
+                    g_replaying = false;
+                    g_drawDepth = 1;
                     g_buffering = PrepareIconSurface(draw->nmcd.hdc);
                     if (g_buffering) g_bufferedFrames++;
                     if (!g_layered && !g_clearOnly) PaintFences(draw->nmcd.hdc);
                     LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
                     g_lastDrawResult = static_cast<int>(result);
-                    if (g_buffering) return result | CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
-                    return AnyHiding() && !g_clearOnly ? (result | CDRF_NOTIFYITEMDRAW) : result;
+                    // Always request completion so a failed surface allocation or classic rendering also balances
+                    // the nesting depth. Item notifications remain optional on the unbuffered path.
+                    return result | CDRF_NOTIFYPOSTPAINT | ((g_buffering || (AnyHiding() && !g_clearOnly)) ? CDRF_NOTIFYITEMDRAW : 0);
+                }
+                if (draw->nmcd.dwDrawStage == CDDS_POSTPAINT && g_drawDepth > 1)
+                {
+                    LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+                    g_drawDepth--;
+                    return result;
+                }
+                if (g_renderBusy) return DefSubclassProc(hwnd, message, wParam, lParam);
+                if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && g_replaying)
+                {
+                    DefSubclassProc(hwnd, message, wParam, lParam);
+                    return CDRF_SKIPDEFAULT;
                 }
                 if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && g_buffering)
                     g_icons.BeforeItem(static_cast<int>(draw->nmcd.dwItemSpec), draw->nmcd.hdc);
                 if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && !g_clearOnly && AnyHiding() && IsItemHidden(static_cast<int>(draw->nmcd.dwItemSpec)))
                 {
                     return CDRF_SKIPDEFAULT;
+                }
+                if (draw->nmcd.dwDrawStage == CDDS_POSTPAINT && g_replaying)
+                {
+                    LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+                    // Present after the control and its owner have finished with the target, just as on a full frame.
+                    if (!g_icons.Present(draw->nmcd.hdc)) QueueFrame();
+                    g_replaying = false; g_drawDepth = 0;
+                    return result;
                 }
                 if (draw->nmcd.dwDrawStage == CDDS_POSTPAINT && g_buffering)
                 {
@@ -649,6 +747,7 @@ namespace
                     catch (...) { g_icons.Reset(); }
                     g_renderBusy = false;
                     g_buffering = false;
+                    g_drawDepth = 0;
                     if (g_paintStarted) { Record(g_profile.Paint, g_paintStarted); g_paintStarted = 0; }
                     g_needsWakePaint = false;
                     g_lastFrame = Ticks(); g_forceFrame = false;
@@ -656,6 +755,7 @@ namespace
                     if (g_framePending) { KillTimer(g_list, FrameTimer); g_framePending = false; }
                     return result;
                 }
+                if (draw->nmcd.dwDrawStage == CDDS_POSTPAINT) g_drawDepth = 0;
             }
             // Explorer runs the whole icon drag inside its handling of this notification and positions the icons through
             // an internal interface, not through window messages. Nax-Folders learns which icons the user drags (their
@@ -814,10 +914,15 @@ namespace
     // Moves the icons that lie in a fence body along with the fence, inside Explorer and therefore at once. Nax-Folders
     // then places them exactly on their slots; without this, they would follow only after its round trip through Explorer.
     unsigned long long IdentityKey(const wchar_t* value);
+    int OwnerIndexOfKey(unsigned long long key)
+    {
+        for (int i = 0; i < g_state.OwnerCount && i < MaxOwners; i++) if (g_state.Owners[i].Key == key) return i;
+        return -1;
+    }
     int OwnerOfKey(unsigned long long key)
     {
-        for (int i = 0; i < g_state.OwnerCount && i < MaxOwners; i++) if (g_state.Owners[i].Key == key) return g_state.Owners[i].Fence;
-        return -1;
+        int index = OwnerIndexOfKey(key);
+        return index < 0 ? -1 : g_state.Owners[index].Fence;
     }
 
     void MoveIconsWithFence(int fence, const RECT& from, int dx, int dy)
@@ -828,23 +933,19 @@ namespace
         body.top = min(body.bottom, body.top + g_state.HeaderHeight);
         IFolderView* view = DesktopFolderView();
         if (!view) return;
+        bool batch = StartPaintBatch();
+        struct Finish { bool Active; ~Finish() { if (Active) EndPaintBatch(); } } finish{batch};
         std::vector<PITEMID_CHILD> items;
         std::vector<POINT> targets;
-        int count = static_cast<int>(SendMessageW(g_list, LVM_GETITEMCOUNT, 0, 0));
+        int count = 0;
+        view->ItemCount(SVGIO_ALLVIEW, &count);
+        count = (std::clamp)(count, 0, 4096);
         for (int index = 0; index < count; index++)
         {
-            RECT icon = {};
-            icon.left = LVIR_ICON;
-            if (!SendMessageW(g_list, LVM_GETITEMRECT, index, reinterpret_cast<LPARAM>(&icon))) continue;
-            POINT center = { (icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2 };
-            // Hidden icons belong to a rolled-up fence lying under this one and stay where they are.
-            if (!PtInRect(&body, center) || IsItemHidden(index)) continue;
             POINT position = {};
             PITEMID_CHILD item = nullptr;
-            if (!SendMessageW(g_list, LVM_GETITEMPOSITION, index, reinterpret_cast<LPARAM>(&position))) continue;
             if (FAILED(view->Item(index, &item)) || !item) continue;
-            POINT confirmed = {};
-            if (FAILED(view->GetItemPosition(item, &confirmed)) || confirmed.x != position.x || confirmed.y != position.y)
+            if (FAILED(view->GetItemPosition(item, &position)) || position.x <= -20000)
             {
                 CoTaskMemFree(item);
                 continue;
@@ -857,6 +958,11 @@ namespace
                 CoTaskMemFree(name);
                 if (!owned) { CoTaskMemFree(item); continue; }
             }
+            else
+            {
+                POINT center = {position.x, position.y + max(16, g_state.CellHeight) / 2};
+                if (!PtInRect(&body, center)) { CoTaskMemFree(item); continue; }
+            }
             items.push_back(item);
             targets.push_back({ position.x + dx, position.y + dy });
         }
@@ -865,9 +971,7 @@ namespace
         LONGLONG positioning = Ticks();
         if (!items.empty())
         {
-            bool batch = StartPaintBatch();
             view->SelectAndPositionItems(static_cast<UINT>(items.size()), const_cast<PCUITEMID_CHILD*>(items.data()), targets.data(), SVSI_POSITIONITEM);
-            if (batch) EndPaintBatch();
         }
         g_profile.PositionUs = Microseconds(Ticks() - positioning);
         for (PITEMID_CHILD item : items) CoTaskMemFree(item);
@@ -934,6 +1038,137 @@ namespace
             POINT{iconSize, static_cast<LONG>(g_instanceId)}, points);
     }
 
+    struct PositionedItems
+    {
+        std::vector<PITEMID_CHILD> Items;
+        std::vector<POINT> Points;
+        ~PositionedItems() { for (auto item : Items) CoTaskMemFree(item); }
+    };
+
+    bool PositionViewport(int fence)
+    {
+        bool batch = StartPaintBatch();
+        struct Finish { bool Active; ~Finish() { if (Active) EndPaintBatch(); } } finish{batch};
+        PositionedItems moved;
+        int count = static_cast<int>(SendMessageW(g_list, LVM_GETITEMCOUNT, 0, 0));
+        if (count < 0 || count > 4096) return false;
+        // The private control in regression tests uses its stable list IDs. Explorer uses its own PIDLs and receives
+        // one positioning transaction, including items outside the viewport. No files are moved or renamed.
+        bool ownerData = (GetWindowLongPtrW(g_list, GWL_STYLE) & LVS_OWNERDATA) != 0;
+        IFolderView* view = DesktopFolderView();
+        struct Release { IFolderView* View; ~Release() { if (View) View->Release(); } } release{view};
+        if (ownerData && !view) return false;
+        for (int index = 0; index < count; index++)
+        {
+            PITEMID_CHILD item = nullptr;
+            unsigned long long key = 0;
+            if (view)
+            {
+                if (FAILED(view->Item(index, &item)) || !item) continue;
+                PWSTR name = nullptr;
+                HRESULT named = SHGetNameFromIDList(item, SIGDN_DESKTOPABSOLUTEPARSING, &name);
+                if (SUCCEEDED(named) && name) key = IdentityKey(name);
+                CoTaskMemFree(name);
+            }
+            else key = static_cast<unsigned int>(SendMessageW(g_list, LVM_MAPINDEXTOID, index, 0));
+            int owner = OwnerIndexOfKey(key);
+            if (owner < 0 || g_state.Owners[owner].Fence != fence || g_state.Owners[owner].Order < 0)
+            { CoTaskMemFree(item); continue; }
+            POINT target = ViewportPosition(g_state, owner), actual = {};
+            if (view) view->GetItemPosition(item, &actual);
+            else SendMessageW(g_list, LVM_GETITEMPOSITION, index, reinterpret_cast<LPARAM>(&actual));
+            if (actual.x == target.x && actual.y == target.y) { CoTaskMemFree(item); continue; }
+            if (view) { moved.Items.push_back(item); moved.Points.push_back(target); }
+            else SendMessageW(g_list, LVM_SETITEMPOSITION32, index, reinterpret_cast<LPARAM>(&target));
+        }
+        if (!moved.Items.empty() && FAILED(view->SelectAndPositionItems(static_cast<UINT>(moved.Items.size()),
+            const_cast<PCUITEMID_CHILD*>(moved.Items.data()), moved.Points.data(), SVSI_POSITIONITEM))) return false;
+        g_itemLayoutReusable = false;
+        g_forceFrame = true;
+        QueueFrame();
+        return true;
+    }
+
+    bool ScrollFence(int fence, int row)
+    {
+        if (fence < 0 || fence >= g_state.Count || g_drag != DragMode::None || g_iconDragging) return false;
+        auto& current = g_state.Fences[fence];
+        if (!IsShown(current) || IsRolled(current)) return false;
+        row = (std::clamp)(row, 0, MaximumScrollRow(current));
+        if (row == current.ScrollRow) return true;
+        int previous = current.ScrollRow;
+        current.ScrollRow = row;
+        try { if (!PositionViewport(fence)) { current.ScrollRow = previous; return false; } }
+        catch (...) { current.ScrollRow = previous; QueueFrame(); return false; }
+        SendPositionsSnapshot();
+        SendEvent(EventKind::ScrollChanged, fence, RECT{row, static_cast<LONG>(g_instanceId), 0, 0}, POINT{});
+        ForgetArea(FullRect(current));
+        return true;
+    }
+
+    bool WheelScroll(POINT point, int delta)
+    {
+        bool rolled = false;
+        int fence = FenceAt(point, &rolled);
+        if (fence < 0 || IsRolled(g_state.Fences[fence]) || MaximumScrollRow(g_state.Fences[fence]) == 0) return false;
+        if (g_wheelFence != fence) { g_wheelFence = fence; g_wheelRemainder = 0; }
+        g_wheelRemainder += delta;
+        int notches = g_wheelRemainder / WHEEL_DELTA;
+        g_wheelRemainder %= WHEEL_DELTA;
+        UINT lines = 3;
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+        int rows = lines == WHEEL_PAGESCROLL ? g_state.Fences[fence].VisibleRows : static_cast<int>((std::min)(lines, 100U));
+        if (notches) ScrollFence(fence, g_state.Fences[fence].ScrollRow - notches * rows);
+        return true;
+    }
+
+    void RevealItem(unsigned long long key)
+    {
+        int owner = OwnerIndexOfKey(key);
+        if (owner < 0) return;
+        int fence = g_state.Owners[owner].Fence;
+        if (fence < 0 || fence >= g_state.Count) return;
+        const auto& current = g_state.Fences[fence];
+        int row = g_state.Owners[owner].Order / max(1, current.Columns);
+        if (row < current.ScrollRow) ScrollFence(fence, row);
+        else if (row >= current.ScrollRow + current.VisibleRows) ScrollFence(fence, row - current.VisibleRows + 1);
+    }
+
+    void RestoreParkedIcons()
+    {
+        IFolderView* view = DesktopFolderView();
+        if (!view) return;
+        struct Release { IFolderView* View; ~Release() { View->Release(); } } release{view};
+        bool batch = StartPaintBatch();
+        struct Finish { bool Active; ~Finish() { if (Active) EndPaintBatch(); } } finish{batch};
+        PositionedItems parked;
+        std::vector<POINT> occupied;
+        int count = 0;
+        if (FAILED(view->ItemCount(SVGIO_ALLVIEW, &count)) || count < 0 || count > 4096) return;
+        for (int index = 0; index < count; index++)
+        {
+            PITEMID_CHILD item = nullptr; POINT point = {};
+            if (FAILED(view->Item(index, &item)) || !item) continue;
+            if (FAILED(view->GetItemPosition(item, &point))) { CoTaskMemFree(item); continue; }
+            if (point.x <= -20000) parked.Items.push_back(item);
+            else { occupied.push_back(point); CoTaskMemFree(item); }
+        }
+        RECT area = {}; GetClientRect(g_list, &area);
+        int cw = (std::max)(40, g_state.CellWidth), ch = (std::max)(40, g_state.CellHeight);
+        for (size_t i = 0; i < parked.Items.size(); i++)
+        {
+            POINT free = {g_state.GridOriginX + g_state.AnchorInset, g_state.GridOriginY};
+            bool found = false;
+            for (int y = g_state.GridOriginY; y + ch <= area.bottom && !found; y += ch)
+                for (int x = g_state.GridOriginX + g_state.AnchorInset; x + cw - g_state.AnchorInset <= area.right; x += cw)
+                    if (std::none_of(occupied.begin(), occupied.end(), [&](POINT p) { return std::abs(p.x - x) < cw && std::abs(p.y - y) < ch; }))
+                    { free = {x, y}; found = true; break; }
+            occupied.push_back(free); parked.Points.push_back(free);
+        }
+        if (!parked.Items.empty()) view->SelectAndPositionItems(static_cast<UINT>(parked.Items.size()),
+            const_cast<PCUITEMID_CHILD*>(parked.Items.data()), parked.Points.data(), SVSI_POSITIONITEM);
+    }
+
     void EndDrag(bool commit)
     {
         if (g_drag == DragMode::None) return;
@@ -966,6 +1201,8 @@ namespace
         current.Top = g_dragRect.top;
         current.Right = g_dragRect.right;
         current.Bottom = g_dragRect.bottom;
+        current.SlotLeft += g_dragRect.left - g_dragOriginal.left;
+        current.SlotTop += g_dragRect.top - g_dragOriginal.top;
         g_forceFrame = true;
         QueueFrame();
         ForgetArea(g_dragOriginal);
@@ -1057,7 +1294,13 @@ namespace
         g_paintStackCount = 0;
         g_stackListMessage = 0;
         Measure measured{g_profile.Begin};
-        if (g_needsWakePaint) UpdateWindow(g_list);
+        if (!g_paintBatchDepth && (g_needsWakePaint || g_framePosted || g_forceFrame || !g_itemLayoutReusable))
+        {
+            // A shell read/scroll can have a final paint queued when the next drag starts. Capture the current rows,
+            // rather than declaring stale geometry reusable and putting the previous page into the drag preview.
+            KillTimer(g_list, FlushFrameTimer); g_framePosted = false; g_forceFrame = true;
+            InvalidateRect(g_list, nullptr, FALSE); UpdateWindow(g_list);
+        }
         g_drag = mode;
         g_dragFence = fence;
         g_dragEdges = edges;
@@ -1065,7 +1308,6 @@ namespace
         g_dragOriginal = FullRect(g_state.Fences[fence]);
         g_dragRect = g_dragOriginal;
         g_previewActive = false;
-        g_itemLayoutReusable = true;
         g_stateDeferred = false;
         g_previewTimerPending = false;
         g_lastPreviewValid = false;
@@ -1085,7 +1327,8 @@ namespace
                 {
                     g_dragIcons->Clear();
                     RECT body = BodyRect(g_state.Fences[fence]);
-                    g_icons.BlendIcons(g_dragIcons->Dc, 255, &body, POINT{-g_dragOriginal.left, -g_dragOriginal.top});
+                    g_icons.BlendIcons(g_dragIcons->Dc, 255, &body, POINT{-g_dragOriginal.left, -g_dragOriginal.top},
+                        [fence](int index) { return !g_state.OwnerCount || ItemOwner(index) == fence; });
                 }
                 else g_dragIcons.reset();
             }
@@ -1154,6 +1397,7 @@ namespace
         static const UINT diagnosticDrag = RegisterWindowMessageW(DiagnosticDragMessage);
         static const UINT paintBatch = RegisterWindowMessageW(PaintBatchMessage);
         static const UINT snapshot = RegisterWindowMessageW(SnapshotMessage);
+        if (message == RevealItemMessage()) { RevealItem(static_cast<unsigned long long>(wParam)); return 0; }
         if (message == FlushFrameMessage())
         {
             g_framePosted = false; KillTimer(hwnd, FlushFrameTimer); g_forceFrame = true;
@@ -1214,6 +1458,13 @@ namespace
             else if (operation == 2) { if (g_drag == DragMode::None) return 0; UpdateDrag(point); }
             else if (operation == 3) EndDrag(true);
             else if (operation == 4) EndDrag(false);
+            else if (operation == 7) return ScrollFence(fence, point.x) ? 1 : 0;
+            else if (operation == 8) return WheelScroll(point, -WHEEL_DELTA) ? 1 : 0;
+            else if (operation == 9)
+            {
+                if (g_drag != DragMode::None || fence < 0 || fence >= g_state.Count) return 0;
+                BeginDrag(DragMode::Resize, fence, EdgeRight | EdgeBottom, point, false);
+            }
             else if (operation == 6) { /* A diagnostic ping returns before Explorer's default message handling. */ }
             else if (operation == 5)
             {
@@ -1225,7 +1476,8 @@ namespace
                     {g_profile.MaxPreviewGapUs, g_icons.LastFailure}, {g_profile.EnumerateUs, g_profile.PositionUs}, {g_profile.MovedItems, g_profile.NotifyUs},
                     {g_previewError, windowRect.right - windowRect.left}, {windowRect.bottom - windowRect.top, IsIconic(g_ghost)},
                     {g_profile.Batches, g_profile.SuppressedPaints}, {static_cast<LONG>(g_stackListMessage), static_cast<LONG>(g_stateMessage)},
-                    {g_profile.Replay.Count, g_profile.Replay.TotalUs}, {g_profile.Replay.MaxUs, g_profile.DirectReplays}};
+                    {g_profile.Replay.Count, g_profile.Replay.TotalUs}, {g_profile.Replay.MaxUs, g_profile.DirectReplays},
+                    {g_profile.NestedPaints, g_profile.MaxDrawDepth}};
                 for (USHORT i = 0; i < g_paintStackCount; i++)
                 {
                     ULONG_PTR address = reinterpret_cast<ULONG_PTR>(g_paintStack[i]);
@@ -1267,7 +1519,7 @@ namespace
             return 1;
         }
         POINT point = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
-        if (g_state.PresentationOpacity < 255 && (message == WM_MOUSEMOVE || message == WM_KEYDOWN || message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN))
+        if (g_state.PresentationOpacity < 255 && (message == WM_MOUSEMOVE || message == WM_MOUSEWHEEL || message == WM_KEYDOWN || message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN))
         {
             g_state.PresentationOpacity = 255;
             g_needsWakePaint = true;
@@ -1281,6 +1533,7 @@ namespace
             POINT cursor;
             GetCursorPos(&cursor);
             ScreenToClient(hwnd, &cursor);
+            if (g_scrollFence >= 0 || ScrollbarAt(cursor) >= 0) { SetCursor(LoadCursorW(nullptr, IDC_ARROW)); return TRUE; }
             int fence = -1;
             int edges = EdgesAt(cursor, &fence);
             if (edges)
@@ -1297,6 +1550,16 @@ namespace
         }
         case WM_LBUTTONDOWN:
         {
+            if (int scroll = ScrollbarAt(point); scroll >= 0)
+            {
+                RECT thumb = ScrollThumb(g_state.Fences[scroll], g_state.HeaderHeight);
+                if (PtInRect(&thumb, point))
+                {
+                    g_scrollFence = scroll; g_scrollGrab = point.y - thumb.top; SetCapture(hwnd);
+                }
+                else ScrollFence(scroll, g_state.Fences[scroll].ScrollRow + (point.y < thumb.top ? -1 : 1) * g_state.Fences[scroll].VisibleRows);
+                return 0;
+            }
             int fence = -1;
             if (int edges = EdgesAt(point, &fence))
             {
@@ -1331,6 +1594,11 @@ namespace
             break;
         }
         case WM_MOUSEMOVE:
+            if (g_scrollFence >= 0 && g_scrollFence < g_state.Count)
+            {
+                ScrollFence(g_scrollFence, ScrollRowAt(g_state.Fences[g_scrollFence], g_state.HeaderHeight, point.y, g_scrollGrab));
+                return 0;
+            }
             if (g_drag != DragMode::None)
             {
                 UpdateDrag(point);
@@ -1339,6 +1607,12 @@ namespace
             UpdateHover(point);
             break;
         case WM_LBUTTONUP:
+            if (g_scrollFence >= 0)
+            {
+                g_scrollFence = -1;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                return 0;
+            }
             if (g_drag != DragMode::None)
             {
                 EndDrag(true);
@@ -1351,8 +1625,15 @@ namespace
             }
             break;
         case WM_CAPTURECHANGED:
+            g_scrollFence = -1;
             if (g_drag != DragMode::None && reinterpret_cast<HWND>(lParam) != hwnd) EndDrag(false);
             break;
+        case WM_MOUSEWHEEL:
+        {
+            POINT client = point; ScreenToClient(hwnd, &client);
+            if (!(GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) && WheelScroll(client, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
+            break;
+        }
         case WM_LBUTTONDBLCLK:
         {
             int fence = HeaderAt(point);
@@ -1447,7 +1728,8 @@ namespace
             message == LVM_DELETEALLITEMS || message == LVM_SORTITEMS || message == LVM_SORTITEMSEX ||
             message == LVM_ARRANGE || message == LVM_SETICONSPACING || message == LVM_SETVIEW || message == LVM_SETIMAGELIST ||
             message == LVM_SETITEMA || message == LVM_SETITEMW || message == LVM_SETITEMTEXTA || message == LVM_SETITEMTEXTW ||
-            message == WM_SIZE || message == WM_SETFONT || message == WM_THEMECHANGED || message == WM_DPICHANGED || message == WM_STYLECHANGED) g_itemLayoutReusable = false;
+            message == WM_SIZE || message == WM_SETFONT || message == WM_THEMECHANGED || message == WM_DPICHANGED || message == WM_STYLECHANGED)
+        { g_itemLayoutReusable = false; g_itemKeys.clear(); }
         return DefSubclassProc(hwnd, message, wParam, lParam);
     }
 
@@ -1459,8 +1741,13 @@ namespace
         KillTimer(g_list, FlushFrameTimer); g_framePosted = false;
         g_detachedForController = g_state.ControllerProcessId;
         if (g_drag != DragMode::None) EndDrag(false);
+        g_scrollFence = -1; g_wheelFence = -1; g_wheelRemainder = 0;
+        if (GetCapture() == g_list) ReleaseCapture();
+        try { RestoreParkedIcons(); } catch (...) { g_icons.LastFailure = 9; }
         DestroyGhost();
         g_buffering = false;
+        g_replaying = false;
+        g_drawDepth = 0;
         KillTimer(g_list, PositionsTimer);
         KillTimer(g_list, HoverTimer);
         g_hoverFence = -1;
@@ -1472,6 +1759,10 @@ namespace
         g_state.Count = 0;
         g_state.HiddenAll = 0;
         g_state.PresentationOpacity = 255;
+        // Unparking starts another short paint batch. Its posted completion must not suppress this final plain frame.
+        KillTimer(g_list, FlushFrameTimer); g_framePosted = false;
+        KillTimer(g_list, FrameTimer); g_framePending = false; g_forceFrame = true; g_itemLayoutReusable = false;
+        InvalidateRect(g_list, nullptr, FALSE);
         if (wasHidingAll) RedrawAllItems();
         UpdateWindow(g_list);
         g_clearOnly = false;
@@ -1479,6 +1770,7 @@ namespace
         RemoveWindowSubclass(g_list, ListProc, SubclassId);
         g_attached = false;
         g_icons.Reset();
+        g_itemKeys.clear();
         if (g_folderView) g_folderView->Release();
         g_folderView = nullptr;
         if (g_controllerWait) UnregisterWaitEx(g_controllerWait, nullptr);

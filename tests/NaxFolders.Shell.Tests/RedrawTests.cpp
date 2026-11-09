@@ -25,20 +25,22 @@ namespace
         Require(SendMessageW(g_list, LVM_GETITEMRECT, index, reinterpret_cast<LPARAM>(&rect)) != 0, "item rectangle unavailable");
         return rect;
     }
-    void Stage(HDC dc, DWORD stage, int index = 0)
+    LRESULT Stage(HDC dc, DWORD stage, int index = 0)
     {
         NMLVCUSTOMDRAW draw = {};
         draw.nmcd.hdr = {g_list, 1, NM_CUSTOMDRAW};
         draw.nmcd.dwDrawStage = stage;
         draw.nmcd.dwItemSpec = index;
         draw.nmcd.hdc = dc;
-        SendMessageW(g_defView, WM_NOTIFY, 1, reinterpret_cast<LPARAM>(&draw));
+        return SendMessageW(g_defView, WM_NOTIFY, 1, reinterpret_cast<LPARAM>(&draw));
     }
     void Frame(Surface& surface) { Stage(surface.Image.Dc, CDDS_PREPAINT); Stage(surface.Image.Dc, CDDS_POSTPAINT); GdiFlush(); }
     void Reset()
     {
         SetWindowSubclass(g_list, ListProc, SubclassId, 0);
         g_icons.Reset();
+        g_drawDepth = 0; g_buffering = false; g_replaying = false; g_currentListMessage = 0; g_itemKeys.clear();
+        g_scrollFence = -1; g_wheelFence = -1; g_wheelRemainder = 0;
         g_itemLayoutReusable = false;
         g_state.DiagnosticMode = 0;
         KillTimer(g_list, FrameTimer); g_lastFrame = 0; g_forceFrame = false; g_framePending = false;
@@ -496,6 +498,141 @@ namespace
             "overlapping fence rectangles changed ownership or included a loose desktop item");
         g_state.OwnerCount = 0;
     }
+    void ReentrantCustomDraw()
+    {
+        Reset(); Surface surface; RECT item = ItemRect(0); surface.Mark(item); Frame(surface);
+        g_forceFrame = true;
+        Stage(surface.Image.Dc, CDDS_PREPAINT);
+        Stage(surface.Image.Dc, CDDS_PREPAINT);
+        Stage(surface.Image.Dc, CDDS_ITEMPREPAINT); surface.Mark(item);
+        Stage(surface.Image.Dc, CDDS_POSTPAINT);
+        Require(g_drawDepth == 1 && g_buffering, "nested completion consumed the active outer frame");
+        // The outer Explorer pass still owns this DC and can replace the nested output with its icon-only plane.
+        RECT full = {0, 0, 600, 300};
+        FillRect(surface.Image.Dc, &full, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        surface.Mark(item);
+        Stage(surface.Image.Dc, CDDS_POSTPAINT);
+        Require((surface.At(420, 200) >> 24) == 192, "a nested paint consumed the outer completion and left only icons");
+        Require(surface.At(item.left + 5, item.top + 5) == Marker, "outer completion lost the retained glyph");
+        Require(g_drawDepth == 0 && !g_buffering, "completed paint retained stale nesting state");
+    }
+    void CachedDrawCompletion()
+    {
+        Reset(); Surface surface; RECT item = ItemRect(0); surface.Mark(item); Frame(surface);
+        g_currentListMessage = WM_PAINT; g_forceFrame = false; g_lastFrame = Ticks();
+        LRESULT flags = Stage(surface.Image.Dc, CDDS_PREPAINT);
+        Require(!(flags & CDRF_SKIPDEFAULT) && (flags & CDRF_NOTIFYPOSTPAINT) && (flags & CDRF_NOTIFYITEMDRAW),
+            "a cached control pre-paint bypassed Explorer's paint lifecycle");
+        // Common controls may erase/replace their target after PREPAINT. The final presentation belongs in POSTPAINT.
+        RECT full = {0, 0, 600, 300}; FillRect(surface.Image.Dc, &full, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        Require(Stage(surface.Image.Dc, CDDS_ITEMPREPAINT) & CDRF_SKIPDEFAULT, "cached glyphs were painted twice");
+        Stage(surface.Image.Dc, CDDS_POSTPAINT);
+        g_currentListMessage = 0;
+        Require((surface.At(420, 200) >> 24) == 192, "cached completion omitted the fence background");
+        Require(surface.At(item.left + 5, item.top + 5) == Marker, "cached completion omitted the retained glyph");
+        Require(g_drawDepth == 0, "cached completion retained an active paint");
+    }
+    struct ExtraItems
+    {
+        explicit ExtraItems(int count)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                LVITEMW item = {}; wchar_t title[] = L"Viewport item";
+                item.mask = LVIF_TEXT | LVIF_IMAGE; item.iItem = i + 1; item.pszText = title; item.iImage = 0;
+                Require(SendMessageW(g_list, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&item)) >= 0, "test item insertion failed");
+            }
+        }
+        ~ExtraItems()
+        {
+            while (SendMessageW(g_list, LVM_GETITEMCOUNT, 0, 0) > 1)
+                SendMessageW(g_list, LVM_DELETEITEM, 1, 0);
+            g_state.OwnerCount = 0;
+        }
+    };
+    void ViewportScrolling()
+    {
+        Reset(); ExtraItems extra(8);
+        g_state.CellWidth = 75; g_state.CellHeight = 75; g_state.AlignToGrid = 0;
+        auto& fence = g_state.Fences[0];
+        fence.Right = 270; fence.Bottom = 235; fence.Columns = 2; fence.VisibleRows = 2;
+        fence.ItemCount = 8; fence.ScrollRow = 0; fence.SlotLeft = 50; fence.SlotTop = 70;
+        g_state.OwnerCount = 8;
+        for (int i = 0; i < 8; i++)
+            g_state.Owners[i] = {static_cast<unsigned int>(SendMessageW(g_list, LVM_MAPINDEXTOID, i, 0)), 0, i};
+        POINT loose = {490, 80}; SendMessageW(g_list, LVM_SETITEMPOSITION32, 8, reinterpret_cast<LPARAM>(&loose));
+        Require(PositionViewport(0), "initial viewport positioning failed");
+        for (int pass = 0; pass < 12; pass++)
+        {
+            Require(ScrollFence(0, pass % 2 ? 0 : 999), "scroll failed");
+            Require(fence.ScrollRow == (pass % 2 ? 0 : 2), "scroll did not clamp to the content range");
+            for (int i = 0; i < 8; i++)
+            {
+                POINT actual = {}, expected = ViewportPosition(g_state, i);
+                SendMessageW(g_list, LVM_GETITEMPOSITION, i, reinterpret_cast<LPARAM>(&actual));
+                Require(actual.x == expected.x && actual.y == expected.y, "a real list item failed to follow its viewport row");
+            }
+        }
+        POINT actual = {}; SendMessageW(g_list, LVM_GETITEMPOSITION, 8, reinterpret_cast<LPARAM>(&actual));
+        Require(actual.x == loose.x && actual.y == loose.y, "scroll moved an unrelated desktop item");
+        Require(WheelScroll({100, 100}, -60) && fence.ScrollRow == 0, "a partial wheel notch moved too early");
+        Require(WheelScroll({100, 100}, -60) && fence.ScrollRow > 0, "high-resolution wheel deltas were discarded");
+        Require(!WheelScroll({550, 270}, -120), "a wheel outside fences was intercepted");
+        RevealItem(g_state.Owners[0].Key);
+        Require(fence.ScrollRow == 0, "keyboard reveal did not restore the first row");
+        RevealItem(g_state.Owners[7].Key);
+        Require(fence.ScrollRow == 2, "keyboard reveal did not expose the last row");
+        g_itemKeys[0] = g_state.Owners[0].Key;
+        MSG pending = {};
+        while (PeekMessageW(&pending, g_list, RevealItemMessage(), RevealItemMessage(), PM_REMOVE)) {}
+        NMLISTVIEW change = {}; change.hdr = {g_list, 1, LVN_ITEMCHANGED}; change.iItem = 0;
+        change.uChanged = LVIF_STATE; change.uNewState = LVIS_SELECTED;
+        SendMessageW(g_defView, WM_NOTIFY, 1, reinterpret_cast<LPARAM>(&change));
+        Require(!PeekMessageW(&pending, g_list, RevealItemMessage(), RevealItemMessage(), PM_REMOVE), "bulk selection queued a scroll for every selected item");
+        change.uOldState = LVIS_SELECTED; change.uNewState = LVIS_SELECTED | LVIS_FOCUSED;
+        SendMessageW(g_defView, WM_NOTIFY, 1, reinterpret_cast<LPARAM>(&change));
+        Require(PeekMessageW(&pending, g_list, RevealItemMessage(), RevealItemMessage(), PM_REMOVE) != 0, "keyboard focus did not request its row");
+        DispatchMessageW(&pending);
+        Require(fence.ScrollRow == 0, "keyboard focus failed to reveal the actual first row");
+    }
+    void DragPendingLayout()
+    {
+        Reset(); g_itemLayoutReusable = false; QueueFrame();
+        BeginDrag(DragMode::Move, 0, 0, {100, 45}, false);
+        Require(!g_itemLayoutReusable, "drag capture declared an unpainted layout reusable");
+        Require(!g_framePosted, "drag capture left the current layout paint deferred");
+        EndDrag(false);
+    }
+    void PreviewOwnership()
+    {
+        Reset(); ExtraItems extra(1);
+        POINT next = {220, 100}; SendMessageW(g_list, LVM_SETITEMPOSITION32, 1, reinterpret_cast<LPARAM>(&next));
+        g_state.Count = 2; g_state.Fences[1] = g_state.Fences[0]; g_state.OwnerCount = 2;
+        for (int i = 0; i < 2; i++) g_state.Owners[i] = {static_cast<unsigned int>(SendMessageW(g_list, LVM_MAPINDEXTOID, i, 0)), i, 0};
+        Surface source; RECT first = ItemRect(0), second = ItemRect(1);
+        Stage(source.Image.Dc, CDDS_PREPAINT);
+        Stage(source.Image.Dc, CDDS_ITEMPREPAINT, 0); GdiFlush(); source.Mark(first);
+        Stage(source.Image.Dc, CDDS_ITEMPREPAINT, 1); GdiFlush(); source.Mark(second);
+        Stage(source.Image.Dc, CDDS_POSTPAINT);
+        ArgbSurface preview(600, 300); preview.Clear(); RECT body = BodyRect(g_state.Fences[0]);
+        g_icons.BlendIcons(preview.Dc, 255, &body, {}, [](int index) { return ItemOwner(index) == 0; });
+        GdiFlush();
+        Require(preview.Pixels[(first.top + 5) * 600 + first.left + 5] == Marker, "preview omitted its own icon");
+        Require(preview.Pixels[(second.top + 5) * 600 + second.left + 5] == 0, "preview captured a neighboring fence's icon");
+    }
+    void ViewportScrollbar()
+    {
+        Reset(); auto& fence = g_state.Fences[0];
+        fence.Columns = 3; fence.VisibleRows = 2; fence.ItemCount = 30; fence.ScrollRow = 0;
+        RECT first = ScrollThumb(fence, 32), track = ScrollTrack(fence, 32);
+        Require(ScrollbarAt({track.left + 2, track.top + 2}) == 0, "visible scrollbar is not interactive");
+        Require(ScrollRowAt(fence, 32, track.top - 100, 0) == 0, "thumb escaped the top");
+        Require(ScrollRowAt(fence, 32, track.bottom + 100, 0) == 8, "thumb cannot reach the last row");
+        fence.ScrollRow = 8; RECT last = ScrollThumb(fence, 32);
+        Require(first.top == track.top && last.bottom == track.bottom, "scrollbar endpoints do not match the viewport");
+        fence.RolledUp = 1;
+        Require(ScrollbarAt({track.left + 2, track.top + 2}) == -1, "a rolled fence exposes its scrollbar");
+    }
 }
 int main()
 {
@@ -544,6 +681,12 @@ int main()
     run("position_update_queue_flushes_one_final_composition", "Eighty paints from queued position updates preserve the last frame, then one posted completion refreshes the final state with timeout recovery.", DeferredComposition);
     run("cached_region_presentation_preserves_alpha_and_clip", "Twenty cache replays preserve glyph orientation and fence alpha, clear transparent space, and leave disjoint clipped regions untouched.", CachedPresentationPixels);
     run("overlapping_fences_keep_separate_icon_ownership", "Native movement distinguishes Apps, Games and loose icons even when their fence rectangles overlap.", OverlappingOwnership);
+    run("reentrant_custom_draw_preserves_outer_completion", "A nested Explorer paint cannot consume the outer post-paint or leave backgrounds and titles missing.", ReentrantCustomDraw);
+    run("cached_draw_completes_explorer_paint_lifecycle", "Cached frames retain control pre/post notifications, skip only item drawing, and restore backgrounds after default target changes.", CachedDrawCompletion);
+    run("viewport_scroll_moves_real_items_without_overlap", "Twelve top/bottom scroll cycles move real list items, keep overflow outside hit testing, preserve loose items and accumulate partial wheel notches.", ViewportScrolling);
+    run("scrollbar_thumb_obeys_viewport_range_and_roll_state", "Thumb dragging reaches both content endpoints, clamps overshoots and disables the scrollbar on rolled fences.", ViewportScrollbar);
+    run("drag_capture_flushes_pending_layout", "A drag cannot mark unpainted scroll geometry reusable or capture a previously queued page.", DragPendingLayout);
+    run("drag_preview_excludes_overlapping_neighbors", "An overlapping fence's glyph stays out of the moving fence preview.", PreviewOwnership);
     KillTimer(g_list, HoverTimer);
     RemoveWindowSubclass(g_list, ListProc, SubclassId);
     RemoveWindowSubclass(g_defView, DefViewProc, SubclassId); DestroyWindow(g_defView); g_icons.Reset(); ImageList_Destroy(images);

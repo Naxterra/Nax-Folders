@@ -211,13 +211,15 @@ internal static class RedrawSelfTest
         private readonly Window _window;
         private readonly IntPtr _list;
         private IntPtr _thumbnail;
+        private readonly double _scale;
 
         public DesktopPreview(IntPtr list, PixelRect rect)
         {
             _list = list;
-            _window = new Window { Title = "Nax-Folders redraw self-test", Width = rect.Width + 40, Height = rect.Height + 100,
-                ResizeMode = ResizeMode.NoResize, Background = Brushes.Black, ShowActivated = false,
-                Content = new System.Windows.Controls.TextBlock { Text = "Live Explorer compositor, after twelve fence moves", Foreground = Brushes.White, Margin = new Thickness(10) } };
+            _scale = Math.Min(1, Math.Min(1100.0 / rect.Width, 650.0 / rect.Height));
+            _window = new Window { Title = "Nax-Folders redraw self-test", Width = rect.Width * _scale + 40, Height = rect.Height * _scale + 100,
+                ResizeMode = ResizeMode.NoResize, Background = Brushes.Black, ShowActivated = false, Topmost = true,
+                Content = new System.Windows.Controls.TextBlock { Text = "Live Explorer desktop composition", Foreground = Brushes.White, Margin = new Thickness(10) } };
             _window.Show();
             int result = DwmRegisterThumbnail(new WindowInteropHelper(_window).Handle, ExplorerWindows.Progman, out _thumbnail);
             Marshal.ThrowExceptionForHR(result);
@@ -231,7 +233,7 @@ internal static class RedrawSelfTest
             ClientToScreen(_list, ref source);
             ScreenToClient(ExplorerWindows.Progman, ref source);
             var properties = new ThumbnailProperties { Flags = 0x1F, Visible = true, Opacity = 255, SourceClientAreaOnly = true,
-                Destination = new Win32.RECT { Left = 10, Top = 40, Right = 10 + rect.Width, Bottom = 40 + rect.Height },
+                Destination = new Win32.RECT { Left = 10, Top = 40, Right = 10 + (int)(rect.Width * _scale), Bottom = 40 + (int)(rect.Height * _scale) },
                 Source = new Win32.RECT { Left = source.X, Top = source.Y, Right = source.X + rect.Width, Bottom = source.Y + rect.Height } };
             Marshal.ThrowExceptionForHR(DwmUpdateThumbnailProperties(_thumbnail, ref properties));
         }
@@ -243,7 +245,7 @@ internal static class RedrawSelfTest
             _window.Title = "Actual Explorer fence drag preview";
             ((System.Windows.Controls.TextBlock)_window.Content).Text = "Actual native drag window, real desktop icons";
             var properties = new ThumbnailProperties { Flags = 0x1F, Visible = true, Opacity = 255, SourceClientAreaOnly = true,
-                Destination = new Win32.RECT { Left = 10, Top = 40, Right = 10 + width, Bottom = 40 + height },
+                Destination = new Win32.RECT { Left = 10, Top = 40, Right = 10 + (int)(width * _scale), Bottom = 40 + (int)(height * _scale) },
                 Source = new Win32.RECT { Left = 0, Top = 0, Right = width, Bottom = height } };
             Marshal.ThrowExceptionForHR(DwmUpdateThumbnailProperties(_thumbnail, ref properties));
         }

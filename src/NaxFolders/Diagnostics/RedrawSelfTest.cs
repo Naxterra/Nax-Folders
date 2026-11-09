@@ -212,6 +212,7 @@ internal static class RedrawSelfTest
         private readonly IntPtr _list;
         private IntPtr _thumbnail;
         private readonly double _scale;
+        internal IntPtr Handle => new WindowInteropHelper(_window).Handle;
 
         public DesktopPreview(IntPtr list, PixelRect rect)
         {

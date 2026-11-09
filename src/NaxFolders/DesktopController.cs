@@ -28,6 +28,7 @@ internal sealed class DesktopController
     private readonly LayoutStore _store;
     private readonly bool _diagnostic;
     internal event Action<ShellEvent, IReadOnlyList<(int X, int Y)>>? DiagnosticEvent;
+    internal IntPtr DiagnosticMenuOwner { get; set; }
     internal bool DiagnosticReady => _snapshot is not null && !_syncing && _bridge is { IsAttached: true };
     internal double DiagnosticMaxReadMs { get; private set; }
     internal double DiagnosticMaxMoveMs { get; private set; }
@@ -836,7 +837,8 @@ internal sealed class DesktopController
             PixelRect rect = ToPixels(placement);
             // Fences from before the grid was known, or from another monitor setup, snap to Explorer's grid once. The result
             // is compared after the placement was clamped to its monitor, so a fence that cannot snap stays as it is.
-            FencePlacement snapped = FromPixels(grid.Snap(rect, WorkAreaPixels(rect)), placement.RolledUp);
+            PixelRect sized = FenceViewport.FitSize(grid, rect, members.Count, WorkAreaPixels(rect));
+            FencePlacement snapped = FromPixels(grid.Snap(sized, WorkAreaPixels(sized)), placement.RolledUp);
             snapped.ScrollRow = placement.ScrollRow;
             if (ToPixels(snapped) != rect)
             {
@@ -992,7 +994,7 @@ internal sealed class DesktopController
         menu.AddSeparator();
         menu.Add(Loc.DefaultFenceTitle + " …", NewFence);
         menu.Add(Loc.RemoveFence, () => RemoveFence(fence));
-        menu.ShowAndRun(_messageWindow.Handle, x, y);
+        menu.ShowAndRun(_diagnostic && DiagnosticMenuOwner != IntPtr.Zero ? DiagnosticMenuOwner : _messageWindow.Handle, x, y);
     }
 
     // ---------------------------------------------------------------- tray menu

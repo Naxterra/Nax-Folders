@@ -5,6 +5,27 @@
 
 namespace nax
 {
+    inline RECT FitViewportSize(const SharedState& state, const SharedFence& fence, RECT rect, const RECT& area)
+    {
+        if (state.AlignToGrid) return rect;
+        int cw = (std::max)(16, state.CellWidth), ch = (std::max)(16, state.CellHeight), pad = state.Padding;
+        int maximumRows = (std::max)(1, static_cast<int>((area.bottom - area.top - state.HeaderHeight - pad) / ch));
+        int minimumRows = (std::min)(maximumRows, (std::max)(1, (60 - state.HeaderHeight - pad + ch - 1) / ch));
+        int rows = (std::clamp)(static_cast<int>((rect.bottom - rect.top - state.HeaderHeight - pad) / ch), minimumRows, maximumRows);
+        auto columns = [&](int gutter)
+        {
+            int maximum = (std::max)(1, static_cast<int>((area.right - area.left - 2 * pad - gutter) / cw));
+            int minimum = (std::min)(maximum, (std::max)(1, (120 - 2 * pad - gutter + cw - 1) / cw));
+            return (std::clamp)(static_cast<int>((rect.right - rect.left - 2 * pad - gutter) / cw), minimum, maximum);
+        };
+        int count = columns(0);
+        int gutter = fence.ItemCount > static_cast<long long>(count) * rows ? 12 : 0;
+        int width = columns(gutter) * cw + 2 * pad + gutter;
+        int height = rows * ch + state.HeaderHeight + pad;
+        int left = rect.right == area.right ? area.right - width : (std::clamp)(static_cast<int>(rect.left), static_cast<int>(area.left), (std::max)(static_cast<int>(area.left), static_cast<int>(area.right) - width));
+        int top = rect.bottom == area.bottom ? area.bottom - height : (std::clamp)(static_cast<int>(rect.top), static_cast<int>(area.top), (std::max)(static_cast<int>(area.top), static_cast<int>(area.bottom) - height));
+        return {left, top, left + width, top + height};
+    }
     inline int MaximumScrollRow(const SharedFence& fence)
     {
         int columns = (std::max)(1, fence.Columns);

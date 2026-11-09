@@ -6,6 +6,36 @@ internal static class ViewportTests
 {
     public static void AddTo(List<(string File, string Name, string Scenario, Action Body)> tests)
     {
+        tests.Add(("ViewportTests.cs", "free_frames_keep_equal_cell_margins_at_both_monitor_edges", "Apps and Games retain their cell spacing while extra frame space is removed without losing monitor-edge alignment.", () =>
+        {
+            var grid = new FenceGrid(32, 76, 85, 6, AnchorInset: 22);
+            var area = new PixelRect(0, 0, 3440, 1392);
+            PixelRect apps = FenceViewport.FitSize(grid, new(0, 0, 582, 557), 37, area);
+            PixelRect games = FenceViewport.FitSize(grid, new(2820, 0, 3440, 463), 39, area);
+            Check.That(apps == new PixelRect(0, 0, 544, 548) && games == new PixelRect(2820, 0, 3440, 463), "frames did not keep complete cells and anchored edges");
+            foreach (var (rect, count) in new[] { (apps, 37), (games, 39) })
+            {
+                var view = FenceViewport.Create(grid, rect, count, 0);
+                Check.That(view.Left - grid.AnchorInset - rect.Left == 6 && rect.Right - (view.Left - grid.AnchorInset + view.Columns * grid.CellWidth) == 6, "horizontal cell margins differ");
+                Check.That(view.Top - rect.Top - grid.HeaderHeight == 3 && rect.Bottom - (view.Top + view.Rows * grid.CellHeight) == 3, "vertical cell margins differ");
+                Check.That(FenceViewport.FitSize(grid, rect, count, area) == rect, "fitting again changed the frame");
+            }
+        }));
+        tests.Add(("ViewportTests.cs", "fitted_scroll_frames_reserve_a_separate_gutter", "Overflow frames keep full cells, equal padding and a scrollbar gutter, including minimum sizes and bottom-right anchoring.", () =>
+        {
+            foreach (int cell in new[] { 16, 76, 128 })
+            {
+                var grid = new FenceGrid(32, cell, cell, 6);
+                var area = new PixelRect(-1920, -200, 0, 840);
+                var rect = FenceViewport.FitSize(grid, new(-300, 600, 0, 840), 500, area);
+                var view = FenceViewport.Create(grid, rect, 500, 999);
+                Check.That(rect.Right == 0 && rect.Bottom == 840 && view.CanScroll, "anchored overflow frame moved or lost scrolling");
+                Check.That(rect.Width == view.Columns * cell + 12 + FenceViewport.ScrollbarWidth && rect.Height == view.Rows * cell + 38, "partial cells or inconsistent padding remain");
+                Check.That(FenceViewport.FitSize(grid, rect, 500, area) == rect, "scroll gutter fitting is not stable");
+                var minimum = FenceViewport.FitSize(grid, new(0, 0, 30, 30), 500, new(0, 0, 1920, 1080));
+                Check.That(minimum.Width >= 120 && minimum.Height >= 60, "fitting fights the minimum placement size");
+            }
+        }));
         tests.Add(("ViewportTests.cs", "overflow_rows_remain_distinct_and_reachable", "Every overflow item has its own position and becomes visible while scrolling; no last-slot stacking.", () =>
         {
             var grid = new FenceGrid(32, 75, 75, 6);

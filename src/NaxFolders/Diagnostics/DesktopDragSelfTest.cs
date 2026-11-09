@@ -37,7 +37,7 @@ internal static class DesktopDragSelfTest
             PreviewRetireBlockedFlags = Values[18].X, PreviewRetireAttempts = Values[18].Y };
     }
 
-    public static int Run(string folder, bool visual, bool scroll = false, bool exitWhileScrolled = false, bool cornersOnly = false)
+    public static int Run(string folder, bool visual, bool scroll = false, bool exitWhileScrolled = false, bool cornersOnly = false, bool contextMenu = false, bool contextOnly = false)
     {
         if (Directory.Exists(folder)) return 2;
         Directory.CreateDirectory(folder);
@@ -62,6 +62,7 @@ internal static class DesktopDragSelfTest
             TaskCompletionSource<Profile>? pending = null;
             var results = new List<object>();
             var lines = new List<string>();
+            int menuRequests = 0;
             IntPtr list = ExplorerWindows.FindIconList();
             uint command = Win32.RegisterWindowMessage(ShellProtocol.DiagnosticDragMessage);
             RedrawSelfTest.DesktopPreview? preview = null;
@@ -72,6 +73,7 @@ internal static class DesktopDragSelfTest
             controller.DiagnosticEvent += (e, points) =>
             {
                 if (e.Kind == ShellEventKind.DragProfile && points.Count >= 19) pending?.TrySetResult(new Profile(e, points));
+                if (e.Kind == ShellEventKind.HeaderMenu) menuRequests++;
             };
             void Send(int operation, int index = 0, int x = 0, int y = 0)
             {
@@ -93,6 +95,7 @@ internal static class DesktopDragSelfTest
             async Task CheckViewport(string name)
             {
                 SharedState state = ReadState();
+                CheckFrameMargins(state);
                 DesktopSnapshot actual = await worker.Run(icons.Read);
                 var byKey = actual.Positions.ToDictionary(pair => ItemIdentity.Key(pair.Key), pair => pair.Value);
                 var grid = new FenceGrid(state.HeaderHeight, state.CellWidth, state.CellHeight, state.Padding,
@@ -109,6 +112,19 @@ internal static class DesktopDragSelfTest
                 }
                 File.WriteAllText(Path.Combine(folder, "viewport-positions.json"), JsonSerializer.Serialize(actual.Positions));
                 lines.Add($"DesktopDragSelfTest::{name} | Every actual Explorer member matches its visible row or unique offscreen position. | PASS");
+            }
+            void CheckFrameMargins(SharedState state)
+            {
+                if (state.AlignToGrid != 0) return;
+                for (int i = 0; i < state.Count; i++)
+                {
+                    SharedFence f = state.Fences[i];
+                    int gutter = f.ItemCount > (long)f.Columns * f.VisibleRows ? FenceViewport.ScrollbarWidth : 0;
+                    if (f.Right - f.Left != f.Columns * state.CellWidth + 2 * state.Padding + gutter ||
+                        f.Bottom - f.Top != f.VisibleRows * state.CellHeight + state.HeaderHeight + state.Padding ||
+                        f.SlotLeft - f.Left != state.Padding + state.AnchorInset || f.SlotTop - f.Top != state.HeaderHeight + state.Padding / 2)
+                        throw new InvalidOperationException($"Fence {i} retains unequal cell margins or a partial row/column.");
+                }
             }
             async Task<PixelRect> Move(int index, string name, int dx, int dy)
             {
@@ -215,6 +231,8 @@ internal static class DesktopDragSelfTest
                 controller.Start();
                 await WaitReady();
                 SharedState initial = ReadState();
+                CheckFrameMargins(initial);
+                lines.Add("DesktopDragSelfTest::frame_margins | All free-positioned frames have complete cells, equal padding and a separate scrollbar gutter. | PASS");
                 using (var batch = new DesktopPaintBatch())
                     File.WriteAllText(Path.Combine(folder, "ui-batch-probe.txt"), $"UI thread: {DesktopPaintBatch.LastWindow}, {DesktopPaintBatch.LastReply}, {DesktopPaintBatch.LastError}");
                 string workerProbe = await worker.Run(() =>
@@ -247,7 +265,7 @@ internal static class DesktopDragSelfTest
                         Environment.Exit(23);
                     }
                 }
-                if (visual)
+                if (visual || contextOnly)
                 {
                     // Observe the compositor while ordinary WM_PAINT handles every move and drop. PrintWindow would
                     // create an extra full paint and can conceal defects in partial or re-entrant desktop paints.
@@ -256,11 +274,14 @@ internal static class DesktopDragSelfTest
                     preview = new RedrawSelfTest.DesktopPreview(list, new PixelRect(monitor.WorkLeft - origin.X,
                         monitor.WorkTop - origin.Y, monitor.WorkLeft + monitor.WorkWidth - origin.X,
                         monitor.WorkTop + monitor.WorkHeight - origin.Y));
-                    File.WriteAllText(Path.Combine(folder, "live-ready.txt"), "Observe the live desktop composition during all moves, without PrintWindow.");
-                    for (int wait = 0; wait < 480 && !File.Exists(Path.Combine(folder, "live-start.txt")); wait++) { CheckCancellation(); await Task.Delay(250); }
-                    if (!File.Exists(Path.Combine(folder, "live-start.txt"))) throw new InvalidOperationException("The live compositor observer was not started.");
+                    if (visual)
+                    {
+                        File.WriteAllText(Path.Combine(folder, "live-ready.txt"), "Observe the live desktop composition during all moves, without PrintWindow.");
+                        for (int wait = 0; wait < 480 && !File.Exists(Path.Combine(folder, "live-start.txt")); wait++) { CheckCancellation(); await Task.Delay(250); }
+                        if (!File.Exists(Path.Combine(folder, "live-start.txt"))) throw new InvalidOperationException("The live compositor observer was not started.");
+                    }
                 }
-                for (int index = 0; index < initial.Count && !cornersOnly; index++)
+                for (int index = 0; index < initial.Count && !cornersOnly && !contextOnly; index++)
                 {
                     SharedFence fence = initial.Fences[index];
                     if (fence.RolledUp != 0) continue;
@@ -271,7 +292,7 @@ internal static class DesktopDragSelfTest
                     await Move(index, name + " return", -dx, 0);
                 }
                 // Exercise actual work-area corners, then verify that a second sync keeps their exact edges.
-                if (initial.Count > 0)
+                if (initial.Count > 0 && !contextOnly)
                 {
                     var origin = new Win32.POINT(); Win32.ClientToScreen(list, ref origin);
                     var monitor = Monitors.Enumerate().First(m => m.Primary);
@@ -329,6 +350,27 @@ internal static class DesktopDragSelfTest
                     if (!File.Exists(Path.Combine(folder, "visual-pass.txt")) || File.ReadAllText(Path.Combine(folder, "visual-pass.txt")).Trim() != "PASS") throw new InvalidOperationException("The actual native drag preview was not visually verified.");
                     Send(4);
                     lines.Add("DesktopDragSelfTest::native_preview | DWM thumbnail of the real Explorer-hosted drag preview inspected. | PASS");
+                }
+                if (contextMenu && initial.Count > 0)
+                {
+                    await Task.Delay(300);
+                    controller.DiagnosticMenuOwner = preview?.Handle ?? IntPtr.Zero;
+                    SharedFence f = ReadState().Fences[0];
+                    bool timedOut = false;
+                    var menuTimeout = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(45) };
+                    menuTimeout.Tick += (_, _) => { timedOut = true; menuTimeout.Stop(); EndMenu(); };
+                    File.WriteAllText(Path.Combine(folder, "context-menu-ready.txt"), "Inspect the real controller menu requested from empty fence-body padding, then dismiss it.");
+                    menuTimeout.Start();
+                    try
+                    {
+                        Send(10, 0, f.Right - 2, f.Bottom - 2);
+                        for (int wait = 0; wait < 480 && !File.Exists(Path.Combine(folder, "context-menu-pass.txt")); wait++) { CheckCancellation(); await Task.Delay(250); }
+                        if (timedOut || menuRequests != 1 || !File.Exists(Path.Combine(folder, "context-menu-pass.txt")) ||
+                            File.ReadAllText(Path.Combine(folder, "context-menu-pass.txt")).Trim() != "PASS")
+                            throw new InvalidOperationException("The fence-body context menu was not inspected and dismissed.");
+                        lines.Add("DesktopDragSelfTest::body_context_menu | Empty-body native hit testing opened the controller fence menu once; visually inspected and dismissed. | PASS");
+                    }
+                    finally { menuTimeout.Stop(); EndMenu(); }
                 }
                 exit = 0;
             }
@@ -418,4 +460,5 @@ internal static class DesktopDragSelfTest
 
     [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool EndMenu();
 }

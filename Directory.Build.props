@@ -6,6 +6,6 @@
     <RepositoryUrl>https://github.com/Naxterra/Nax-Folders</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <Deterministic>true</Deterministic>
-    <Version>0.1.6</Version>
+    <Version>0.1.7</Version>
   </PropertyGroup>
 </Project>

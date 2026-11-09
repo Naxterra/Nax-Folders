@@ -4,7 +4,7 @@ A desktop organizer for Windows 10 and 11. Nax-Folders groups Explorer's desktop
 
 ## Features
 
-- **Fences** can be moved, resized, colored, made more or less transparent and rolled up to the title bar. Rolled-up fences can expand on hover.
+- **Fences** can be moved, resized, colored, made more or less transparent and rolled up to the title bar. Free-positioned frames fit complete icon cells with consistent padding. Right-click the title or empty space inside a fence for its menu; individual icons keep Explorer's menus. Rolled-up fences can expand on hover.
 - **Edge and corner snapping** aligns moved fences to nearby monitor work-area edges, including above the taskbar. Icons follow a cached drag preview and keep their fence membership when boxes overlap.
 - **Scrolling** keeps fences at the size you choose. Use the mouse wheel or drag the scrollbar to reach additional rows. Scroll positions are saved with each monitor layout.
 - **Draw a fence.** Drawing a selection rectangle on the empty desktop offers to create a fence right there, either with the selected loose icons in their desktop order or empty.

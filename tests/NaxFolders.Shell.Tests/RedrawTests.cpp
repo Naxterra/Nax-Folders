@@ -758,6 +758,62 @@ namespace
         Require(!g_previewRetiring && g_iconUploads == 0, "a stationary title click replaced the icon target");
         Require(!GetUpdateRect(g_list, nullptr, FALSE), "a stationary title click invalidated the desktop");
     }
+    std::vector<ShellEvent> contextEvents;
+    LRESULT CALLBACK ReceiveContextEvent(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR)
+    {
+        if (message == WM_COPYDATA)
+        {
+            auto data = reinterpret_cast<COPYDATASTRUCT*>(lParam);
+            if (data->cbData >= sizeof(ShellEvent)) contextEvents.push_back(*static_cast<const ShellEvent*>(data->lpData));
+            return 1;
+        }
+        return DefSubclassProc(hwnd, message, wParam, lParam);
+    }
+    void FenceBodyContextMenu()
+    {
+        Reset(); contextEvents.clear();
+        HWND receiver = CreateWindowExW(0, L"STATIC", L"Context test receiver", 0, 0, 0, 0, 0, nullptr, nullptr, g_instance, nullptr);
+        Require(receiver != nullptr, "context receiver failed");
+        SetWindowSubclass(receiver, ReceiveContextEvent, 0x4244, 0);
+        auto previousWindow = g_state.ControllerWindow; auto previousPid = g_state.ControllerProcessId;
+        g_state.ControllerWindow = reinterpret_cast<long long>(receiver); g_state.ControllerProcessId = GetCurrentProcessId();
+        struct Cleanup { HWND Window; long long Previous; unsigned int Pid; ~Cleanup() { DestroyWindow(Window); g_state.ControllerWindow = Previous; g_state.ControllerProcessId = Pid; } } cleanup{receiver, previousWindow, previousPid};
+        POINT blank = {420, 250};
+        Require(ContextFenceAt(blank) == 0, "empty body space did not belong to its fence");
+        ListProc(g_list, WM_RBUTTONDOWN, 0, MAKELPARAM(blank.x, blank.y), SubclassId, 0);
+        ListProc(g_list, WM_RBUTTONUP, 0, MAKELPARAM(blank.x, blank.y), SubclassId, 0);
+        Require(contextEvents.size() == 1 && contextEvents.back().Kind == static_cast<int>(EventKind::HeaderMenu) && contextEvents.back().Fence == 0,
+            "a body right-click failed to open exactly one fence menu");
+        POINT screen = ToScreen(blank);
+        Require(contextEvents.back().ScreenX == screen.x && contextEvents.back().ScreenY == screen.y, "menu point was not converted to screen pixels");
+        ListProc(g_list, WM_CONTEXTMENU, 0, MAKELPARAM(screen.x, screen.y), SubclassId, 0);
+        Require(contextEvents.size() == 2, "a direct context request was swallowed");
+        RECT icon = {LVIR_ICON, 0, 0, 0}; SendMessageW(g_list, LVM_GETITEMRECT, 0, reinterpret_cast<LPARAM>(&icon));
+        POINT onIcon = {(icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2};
+        Require(ItemAt(onIcon) && ContextFenceAt(onIcon) == -1, "an icon lost its Explorer context menu");
+        Require(ContextFenceAt({550, 275}) == -1, "loose desktop space was intercepted");
+        g_state.Fences[0].RolledUp = 1;
+        Require(ContextFenceAt(blank) == -1 && ContextFenceAt({100, 40}) == 0, "rolled body or title context is wrong");
+        g_state.HiddenAll = 1; Require(ContextFenceAt({100, 40}) == -1, "hidden fence intercepted a click");
+        g_state.HiddenAll = 0; g_state.Fences[0].RolledUp = 0;
+        g_state.Count = 2; g_state.Fences[1] = g_state.Fences[0]; g_state.Fences[1].Top = 20;
+        Require(ContextFenceAt({420, 60}) == 1, "a covered lower header received the foreground fence's context menu");
+    }
+    void FrameCellMargins()
+    {
+        Reset(); g_state.AlignToGrid = 0; g_state.CellWidth = 76; g_state.CellHeight = 85; g_state.Padding = 6; g_state.HeaderHeight = 32;
+        RECT area = {0, 0, 3440, 1392};
+        g_state.Fences[0].ItemCount = 37;
+        RECT apps = FitViewportSize(g_state, g_state.Fences[0], RECT{0, 0, 582, 557}, area);
+        RECT expected = {0, 0, 544, 548};
+        Require(EqualRect(&apps, &expected), "native free frame fitting differs from managed cell margins");
+        RECT again = FitViewportSize(g_state, g_state.Fences[0], apps, area);
+        Require(EqualRect(&again, &apps), "native frame fitting is not stable");
+        RECT scrolling = FitViewportSize(g_state, g_state.Fences[0], RECT{2960, 1178, 3440, 1392}, area);
+        Require(scrolling.right == 3440 && scrolling.bottom == 1392 &&
+            (scrolling.right - scrolling.left - 24) % 76 == 0 && (scrolling.bottom - scrolling.top - 38) % 85 == 0,
+            "scrolling frame lost its gutter, full cells or anchored edges");
+    }
     void PreviewMotionDoesNotRepaintDesktop()
     {
         Reset(); Surface surface; surface.Mark(ItemRect(0)); Frame(surface);
@@ -888,6 +944,8 @@ int main()
     run("background_pixel_updates_do_not_reposition_windows", "Twenty background images upload without repeated show, reorder or position changes of desktop children.", BackdropPixelsDoNotRepositionWindows);
     run("transition_dirties_one_complete_item_range", "The source-hide/drop requests one complete item range, and never paints an unfinished positioning batch.", TransitionMarksOneCompleteRange);
     run("stationary_title_click_does_not_repaint_desktop", "A press/release without movement preserves the target and does not start a repaint or preview handoff.", StationaryTitleClickDoesNotPaint);
+    run("empty_fence_body_opens_app_menu_and_icons_keep_shell_menu", "Title/body and direct context requests route once with screen coordinates; icons, loose space and hidden/rolled bodies remain shell-owned, and foreground fences win overlaps.", FenceBodyContextMenu);
+    run("native_frames_keep_complete_cells_and_equal_margins", "Native sizing matches managed Apps dimensions, stays idempotent and reserves a scrollbar gutter at the bottom-right monitor corner.", FrameCellMargins);
     KillTimer(g_list, HoverTimer);
     RemoveWindowSubclass(g_list, ListProc, SubclassId);
     RemoveWindowSubclass(g_defView, DefViewProc, SubclassId); DestroyWindow(g_defView); g_icons.Reset(); ImageList_Destroy(images);

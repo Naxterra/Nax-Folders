@@ -646,10 +646,25 @@ namespace
         return index >= 0 && (hit.flags & LVHT_ONITEM) && !IsItemHidden(index);
     }
 
+    int ContextFenceAt(POINT point)
+    {
+        bool rolledBody = false;
+        int fence = FenceAt(point, &rolledBody);
+        if (fence < 0) return -1;
+        RECT header = HeaderRect(g_state.Fences[fence]);
+        return PtInRect(&header, point) || !ItemAt(point) ? fence : -1;
+    }
+
     POINT ToScreen(POINT client)
     {
         ClientToScreen(g_list, &client);
         return client;
+    }
+
+    bool RequestFenceMenu(POINT point)
+    {
+        int fence = ContextFenceAt(point);
+        return fence >= 0 && SendEvent(EventKind::HeaderMenu, fence, FullRect(g_state.Fences[fence]), ToScreen(point));
     }
 
     void Detach();
@@ -1328,6 +1343,14 @@ namespace
         g_needsWakePaint = true;
         if (GetCapture() == g_list) ReleaseCapture();
         if (commit && mode == DragMode::Move) SnapMove(g_dragRect);
+        if (commit && mode == DragMode::Resize && !g_state.AlignToGrid && g_state.CellWidth >= 16 && g_state.CellHeight >= 16)
+        {
+            RECT before = g_dragRect, area = MonitorWorkArea(before);
+            g_dragRect = FitViewportSize(g_state, g_state.Fences[fence], before, area);
+            int width = g_dragRect.right - g_dragRect.left, height = g_dragRect.bottom - g_dragRect.top;
+            if (g_dragEdges & EdgeLeft) { g_dragRect.left = max(area.left, before.right - width); g_dragRect.right = g_dragRect.left + width; }
+            if (g_dragEdges & EdgeTop) { g_dragRect.top = max(area.top, before.bottom - height); g_dragRect.bottom = g_dragRect.top + height; }
+        }
         g_previewRetiring = g_ghost && IsWindowVisible(g_ghost);
         if (g_previewRetiring)
         {
@@ -1359,6 +1382,17 @@ namespace
         current.Bottom = g_dragRect.bottom;
         current.SlotLeft += g_dragRect.left - g_dragOriginal.left;
         current.SlotTop += g_dragRect.top - g_dragOriginal.top;
+        if (mode == DragMode::Resize && !g_state.AlignToGrid && g_state.CellWidth >= 16 && g_state.CellHeight >= 16)
+        {
+            current.VisibleRows = max(1, (current.Bottom - current.Top - g_state.HeaderHeight - g_state.Padding) / g_state.CellHeight);
+            current.Columns = max(1, (current.Right - current.Left - 2 * g_state.Padding) / g_state.CellWidth);
+            if (current.ItemCount > static_cast<long long>(current.Columns) * current.VisibleRows)
+                current.Columns = max(1, (current.Right - current.Left - 2 * g_state.Padding - 12) / g_state.CellWidth);
+            current.ScrollRow = (std::clamp)(current.ScrollRow, 0, MaximumScrollRow(current));
+            current.SlotLeft = current.Left + g_state.Padding + g_state.AnchorInset;
+            current.SlotTop = current.Top + g_state.HeaderHeight + g_state.Padding / 2;
+            PositionViewport(fence);
+        }
         UpdateDesktopBackdrop();
         g_forceFrame = true;
         QueueFrame();
@@ -1637,6 +1671,7 @@ namespace
                 if (g_drag != DragMode::None || fence < 0 || fence >= g_state.Count) return 0;
                 BeginDrag(DragMode::Resize, fence, EdgeRight | EdgeBottom, point, false);
             }
+            else if (operation == 10) return RequestFenceMenu(point) ? 1 : 0;
             else if (operation == 6) { /* A diagnostic ping returns before Explorer's default message handling. */ }
             else if (operation == 5)
             {
@@ -1830,23 +1865,18 @@ namespace
             break;
         }
         case WM_RBUTTONDOWN:
-            if (HeaderAt(point) >= 0) return 0;
+            if (ContextFenceAt(point) >= 0) return 0;
             break;
         case WM_RBUTTONUP:
         {
-            int fence = HeaderAt(point);
-            if (fence >= 0)
-            {
-                SendEvent(EventKind::HeaderMenu, fence, FullRect(g_state.Fences[fence]), ToScreen(point));
-                return 0;
-            }
+            if (RequestFenceMenu(point)) return 0;
             break;
         }
         case WM_CONTEXTMENU:
         {
             POINT client = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
             ScreenToClient(hwnd, &client);
-            if (lParam != -1 && HeaderAt(client) >= 0) return 0;
+            if (lParam != -1 && RequestFenceMenu(client)) return 0;
             break;
         }
         case LVM_SETITEMPOSITION:

@@ -68,19 +68,52 @@ internal static class LayoutTests
             DesktopLayout restored = LayoutJson.Deserialize(LayoutJson.Serialize(layout));
             LayoutEditor.RenameItem(layout, "2", "2b");
             layout.KnownItems["new"] = new DateTime(2026, 2, 1);
-            LayoutEditor.KeepIdentities(restored, layout.KnownItems, [("2", "2b")]);
+            DateTime now = new(2026, 2, 2);
+            LayoutEditor.KeepIdentities(restored, layout.KnownItems, [("2", "2b")], now);
             Check.Equal("1,2b,3", restored.Fences.First(fence => fence.Id == a.Id).Tabs[0].Items, "restored fence A");
             Check.That(restored.KnownItems.ContainsKey("2b") && !restored.KnownItems.ContainsKey("2"), "the old name came back");
             Check.That(restored.KnownItems.ContainsKey("new"), "an item seen after the undo point would be sorted again as new");
             // Renaming there and back again ends with the current name.
             DesktopLayout twice = LayoutJson.Deserialize(LayoutJson.Serialize(restored));
-            LayoutEditor.KeepIdentities(twice, layout.KnownItems, [("2b", "2c"), ("2c", "2b")]);
+            LayoutEditor.KeepIdentities(twice, layout.KnownItems, [("2b", "2c"), ("2c", "2b")], now);
             Check.Equal("1,2b,3", twice.Fences.First(fence => fence.Id == a.Id).Tabs[0].Items, "rename chain");
-            // A state from after the rename, where a new file took the old name, keeps both files apart.
-            DesktopLayout later = LayoutJson.Deserialize(LayoutJson.Serialize(restored));
-            later.Fences.First(fence => fence.Id == a.Id).Tabs[0].Items.Add("2");
-            LayoutEditor.KeepIdentities(later, layout.KnownItems, [("2", "2b")]);
-            Check.Equal("1,2b,3,2", later.Fences.First(fence => fence.Id == a.Id).Tabs[0].Items, "the new file with the old name became a second renamed item");
+        }));
+        tests.Add(("LayoutTests.cs", "undo_marks_replay_only_renames_made_after_the_restored_state", "Each undo and redo state remembers how many renames came before it, and old renames are no longer needed once no state predates them.", () =>
+        {
+            var history = new UndoHistory();
+            history.Record("before any rename", mark: 0);
+            history.Record("after two renames", mark: 2);
+            Check.That(history.OldestMark == 0, "the oldest state predates every rename");
+            Check.That(history.Undo("now, after three renames", currentMark: 3) == "after two renames" && history.LastMark == 2, "undo lost the rename count of its state");
+            Check.That(history.Redo("after two renames", currentMark: 2) == "now, after three renames" && history.LastMark == 3, "redo lost the rename count of its state");
+            Check.That(new UndoHistory().OldestMark is null, "an empty history reported a state");
+        }));
+        tests.Add(("LayoutTests.cs", "rename_onto_a_deleted_files_name_replaces_its_stale_entry", "Renaming b to the name of a deleted file a moves b's own place to the new name and drops the deleted file's leftover entry.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out Fence b);
+            layout.Arrangements["one"] = new Arrangement { Icons = { ["2"] = new IconPlacement { X = 1 }, ["4"] = new IconPlacement { X = 4 } } };
+            layout.KnownItems["2"] = new DateTime(2026, 1, 1);
+            layout.KnownItems["4"] = new DateTime(2026, 1, 9);
+            // "2" was deleted but is still remembered; "4" is renamed to "2".
+            LayoutEditor.RenameItem(layout, "4", "2");
+            Check.Equal("1,3", a.Tabs[0].Items, "the deleted file's entry stayed in fence A");
+            Check.Equal("2,5", b.Tabs[0].Items, "the renamed file lost its own place in fence B");
+            Check.That(layout.Arrangements["one"].Icons["2"].X == 4 && layout.KnownItems["2"] == new DateTime(2026, 1, 9), "the deleted file's position or history won over the renamed one");
+            // A change of letter case only is still a rename of the same entry.
+            b.Tabs[0].Items.Add("note.txt");
+            LayoutEditor.RenameItem(layout, "note.txt", "Note.txt");
+            Check.Equal("2,5,Note.txt", b.Tabs[0].Items, "a case-only rename removed the item");
+        }));
+        tests.Add(("LayoutTests.cs", "undo_does_not_bring_back_forgotten_items", "A state restored by undo forgets the items the current layout has already forgotten, so the next sync does not forget them again.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out _);
+            DateTime now = new(2026, 6, 1);
+            layout.KnownItems["1"] = now; layout.KnownItems["2"] = now.AddDays(-60); layout.KnownItems["3"] = now;
+            DesktopLayout restored = LayoutJson.Deserialize(LayoutJson.Serialize(layout));
+            LayoutEditor.ForgetMissingItems(layout, new HashSet<string> { "1", "3", "4", "5" }, now);
+            LayoutEditor.KeepIdentities(restored, layout.KnownItems, [], now);
+            Check.Equal("1,3", restored.Fences.First(fence => fence.Id == a.Id).Tabs[0].Items, "the forgotten item came back with undo");
+            Check.That(!restored.KnownItems.ContainsKey("2") && restored.KnownItems.ContainsKey("1"), "known items were not carried over correctly");
         }));
         tests.Add(("LayoutTests.cs", "fence_drawn_around_icons_takes_only_loose_ones", "A fence drawn around a selection takes the selected loose icons in order, and icons already in another fence stay there.", () =>
         {

@@ -60,8 +60,12 @@ internal sealed class DesktopController
     private int _snapshotRequestNumber;
     private List<Guid> _published = [];
     private readonly Dictionary<uint, List<Guid>> _publishedBySequence = [];
-    /// <summary>Desktop renames of this session in order, applied again to a layout that undo or redo restores.</summary>
-    private readonly List<(string OldId, string NewId)> _renames = [];
+    /// <summary>
+    /// Desktop renames of this session in order, numbered from one. Each undo state carries the count of renames made
+    /// before it was taken, and a restored state gets exactly the renames made after that.
+    /// </summary>
+    private readonly List<(long Number, string OldId, string NewId)> _renames = [];
+    private long _renameCount;
     private bool _autoArrangeShown;
     private readonly DateTime _startedAt = DateTime.Now;
     private static readonly TimeSpan ForgetSettleTime = TimeSpan.FromHours(1);
@@ -274,6 +278,8 @@ internal sealed class DesktopController
             ? PublishedFence(e.Fence, (uint)e.ScreenX)
             : PublishedFence(e.Fence, 0);
         var rect = new PixelRect(e.Left, e.Top, e.Right, e.Bottom);
+        // A report the module had to send again may arrive twice; ScreenY numbers it, and each number is taken once.
+        if (e.Kind is ShellEventKind.FenceRectChanged or ShellEventKind.ScrollChanged && e.ScreenY != 0 && !TakeNotice(e.ScreenY)) return;
         switch (e.Kind)
         {
             case ShellEventKind.PositionsSnapshot when e.ScreenY == _moduleInstance:
@@ -352,12 +358,25 @@ internal sealed class DesktopController
         }
     }
 
+    private readonly HashSet<int> _takenNotices = [];
+    private readonly Queue<int> _takenOrder = new();
+
+    private bool TakeNotice(int serial)
+    {
+        if (!_takenNotices.Add(serial)) return false;
+        _takenOrder.Enqueue(serial);
+        if (_takenOrder.Count > 256) _takenNotices.Remove(_takenOrder.Dequeue());
+        return true;
+    }
+
     private void OnExplorerRestarted()
     {
         Log.Write("Explorer restarted.");
         _tray?.Add();
         _progman = ExplorerWindows.Progman;
         _attachFailures = 0;
+        // A new Explorer numbers its reports from one again.
+        _takenNotices.Clear(); _takenOrder.Clear();
         _bridge?.Reset();
         _nativeSnapshot = null;
         _worker.Run(() =>
@@ -426,9 +445,8 @@ internal sealed class DesktopController
                 {
                     _nativeSnapshot = null;
                     LayoutEditor.RenameItem(_layout, e.OldFullPath, e.FullPath);
-                    _renames.Add((e.OldFullPath, e.FullPath));
-                    // Undo reaches only a limited number of states back; older renames are already in all of them.
-                    if (_renames.Count > 1000) _renames.RemoveAt(0);
+                    _renames.Add((++_renameCount, e.OldFullPath, e.FullPath));
+                    TrimRenames();
                     ScheduleSave();
                     Restart(_syncTimer);
                 });
@@ -483,7 +501,7 @@ internal sealed class DesktopController
     private void Change(Action mutate, bool undoable = true)
     {
         _dragGeneration++;
-        if (undoable) _history.Record(LayoutJson.Serialize(_layout));
+        if (undoable) RecordUndo();
         mutate();
         EnsureFencePlacements();
         ScheduleSave();
@@ -493,23 +511,37 @@ internal sealed class DesktopController
 
     public void Undo()
     {
-        string? state = _history.Undo(LayoutJson.Serialize(_layout));
-        if (state is not null) ReplaceLayout(state);
+        string? state = _history.Undo(LayoutJson.Serialize(_layout), _renameCount);
+        if (state is not null) ReplaceLayout(state, _history.LastMark);
     }
 
     public void Redo()
     {
-        string? state = _history.Redo(LayoutJson.Serialize(_layout));
-        if (state is not null) ReplaceLayout(state);
+        string? state = _history.Redo(LayoutJson.Serialize(_layout), _renameCount);
+        if (state is not null) ReplaceLayout(state, _history.LastMark);
     }
 
-    private void ReplaceLayout(string state)
+    private void RecordUndo()
+    {
+        _history.Record(LayoutJson.Serialize(_layout), _renameCount);
+        TrimRenames();
+    }
+
+    /// <summary>Renames older than every state undo or redo can still return are in all of them already.</summary>
+    private void TrimRenames()
+    {
+        long oldest = _history.OldestMark ?? _renameCount;
+        _renames.RemoveAll(rename => rename.Number <= oldest);
+    }
+
+    private void ReplaceLayout(string state, long renamesBefore)
     {
         // A move computed for the layout before the undo must not be applied to the restored one.
         _dragGeneration++;
         Dictionary<string, DateTime> known = _layout.KnownItems;
         _layout = LayoutJson.Deserialize(state);
-        LayoutEditor.KeepIdentities(_layout, known, _renames);
+        LayoutEditor.KeepIdentities(_layout, known, _renames.Where(rename => rename.Number > renamesBefore).Select(rename => (rename.OldId, rename.NewId)), DateTime.Now);
+        TrimRenames();
         EnsureArrangement();
         ScheduleSave();
         Publish();
@@ -766,7 +798,7 @@ internal sealed class DesktopController
             // of a revealed rolled fence still leaves that fence rather than being mistaken for a hidden icon move.
             _revealedDuringDrag.Clear();
             bool changed = changes.Count > 0;
-            if (changed) _history.Record(LayoutJson.Serialize(_layout));
+            if (changed) RecordUndo();
             try
             {
                 LayoutEditor.ApplyMembershipChanges(_layout, changes, present);
@@ -790,12 +822,12 @@ internal sealed class DesktopController
             LayoutEditor.RegisterItems(_layout, snapshot.Items, DateTime.Now);
             // Items gone from the desktop for a month are forgotten, so the item lists do not grow without limit. Right after
             // a start, a sync client or a network desktop may not have brought every item back yet, so nothing is forgotten
-            // during the first hour; before anything is forgotten, the layout is recorded for undo.
+            // during the first hour. Like a rename, forgetting is not a layout change the user made: undo does not bring
+            // forgotten items back (KeepIdentities forgets them in a restored state too), and it records no undo state.
             DateTime now = DateTime.Now;
             if (now - _startedAt > ForgetSettleTime
                 && _layout.KnownItems.Any(pair => !present.Contains(pair.Key) && now - pair.Value > LayoutEditor.ForgetAfter))
             {
-                _history.Record(LayoutJson.Serialize(_layout));
                 int forgotten = LayoutEditor.ForgetMissingItems(_layout, present, now);
                 Log.Write($"Forgot {forgotten} items that were not on the desktop for {LayoutEditor.ForgetAfter.TotalDays} days.");
                 changed = true;
@@ -979,13 +1011,24 @@ internal sealed class DesktopController
 
     // ---------------------------------------------------------------- fence actions
 
-    private void MoveFence(Fence fence, PixelRect rect) => Change(() =>
+    private void MoveFence(Fence fence, PixelRect rect)
     {
         bool rolled = Current.Fences.TryGetValue(fence.Id, out FencePlacement? placement) && placement.RolledUp;
         int scrollRow = placement?.ScrollRow ?? 0;
-        Current.Fences[fence.Id] = FromPixels(SnapToGrid(rect), rolled);
-        Current.Fences[fence.Id].ScrollRow = scrollRow;
-    });
+        FencePlacement moved = FromPixels(SnapToGrid(rect), rolled);
+        // A move that ends where the fence already is changes nothing and gets no undo step. The module still gets the
+        // snapped rectangle again, in case its own copy differs by the snap.
+        if (placement is not null && ToPixels(moved) == ToPixels(placement))
+        {
+            Publish();
+            return;
+        }
+        Change(() =>
+        {
+            Current.Fences[fence.Id] = moved;
+            Current.Fences[fence.Id].ScrollRow = scrollRow;
+        });
+    }
 
     private void ToggleRoll(Fence fence) => Change(() =>
     {

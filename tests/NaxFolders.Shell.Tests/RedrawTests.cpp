@@ -936,15 +936,21 @@ namespace
         DestroyWindow(receiver);
         g_state.ControllerWindow = 0;
         Notify(EventKind::ScrollChanged, 0, RECT{2, 0, 0, 0});
+        int serial = g_notices.empty() ? 0 : g_notices[0].Serial;
         RetryNotices();
         Require(g_notices.size() == 1, "a notice was given up before its five seconds");
+        Require(serial != 0 && g_notices[0].Serial == serial, "a retry changed the report's number, so the controller could not drop a duplicate");
         g_notices[0].Since -= NoticeLifetime;
         RetryNotices();
         Require(g_notices.empty(), "an unresponsive controller kept a notice pending forever");
-        for (int fence = 0; fence <= static_cast<int>(MaxNotices); fence++) Notify(EventKind::FenceRectChanged, fence % MaxFences, RECT{fence, 0, 0, 0});
+        // Fill the queue with one report per kind and fence; a further report must push out a scroll, never a move.
+        g_notices.clear();
         for (int fence = 0; fence < MaxFences; fence++) Notify(EventKind::ScrollChanged, fence, RECT{fence, 0, 0, 0});
-        Notify(EventKind::ScrollChanged, 0, RECT{999, 0, 0, 0});
-        Require(g_notices.size() <= MaxNotices && g_notices.back().Rect.left == 999, "a full queue dropped the newest report");
+        for (int fence = 0; fence < MaxFences; fence++) Notify(EventKind::FenceRectChanged, fence, RECT{fence, 0, 0, 0});
+        Require(g_notices.size() == MaxNotices, "the queue did not hold one report per kind and fence");
+        Notify(EventKind::FenceRectChanged, MaxFences, RECT{999, 0, 0, 0});
+        auto moves = std::count_if(g_notices.begin(), g_notices.end(), [](const Notice& notice) { return notice.Kind == EventKind::FenceRectChanged; });
+        Require(g_notices.size() == MaxNotices && g_notices.back().Rect.left == 999 && moves == MaxFences + 1, "a full queue dropped a fence move instead of a scroll");
         g_notices.clear();
         KillTimer(g_list, NoticeTimer); g_stateDeferred = false;
         g_state.ControllerWindow = previousWindow; g_state.Sequence = previousSequence;

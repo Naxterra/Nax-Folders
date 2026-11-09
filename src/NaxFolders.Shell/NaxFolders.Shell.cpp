@@ -232,22 +232,30 @@ namespace
 
     // Fence moves and scroll positions that Nax-Folders did not take in time. They are sent again, and newer fence states
     // from Nax-Folders wait until it has them, so a slow moment in Nax-Folders does not put a moved fence back. ScreenX
-    // carries the sequence of the publication the fence index refers to.
-    struct Notice { EventKind Kind; int Fence; RECT Rect; unsigned int Sequence; ULONGLONG Since; };
+    // carries the sequence of the publication the fence index refers to. ScreenY numbers the report: a send that timed
+    // out may still reach Nax-Folders later, so a retry can arrive twice, and Nax-Folders takes each number once.
+    struct Notice { EventKind Kind; int Fence; RECT Rect; unsigned int Sequence; ULONGLONG Since; int Serial; };
     std::vector<Notice> g_notices;
     int g_noticeTries;
+    int g_noticeSerial;
     constexpr ULONGLONG NoticeLifetime = 5000;
     constexpr size_t MaxNotices = 2 * MaxFences;
 
     void Notify(EventKind kind, int fence, const RECT& rect)
     {
         unsigned int sequence = g_state.Sequence;
-        if (g_notices.empty() && SendEvent(kind, fence, rect, POINT{ static_cast<LONG>(sequence), 0 })) return;
-        // A newer report about the same fence replaces the older one. A full queue gives up its oldest report rather than
-        // this new one.
+        int serial = g_noticeSerial = g_noticeSerial == INT_MAX ? 1 : g_noticeSerial + 1;
+        if (g_notices.empty() && SendEvent(kind, fence, rect, POINT{ static_cast<LONG>(sequence), serial })) return;
+        // A newer report about the same fence replaces the older one. One report per kind and fence fits, so the queue
+        // only fills up with reports about fences that no longer exist; then a scroll report gives way first, since
+        // losing it costs only the scroll position, and a fence move only when no scroll report is left.
         std::erase_if(g_notices, [&](const Notice& notice) { return notice.Kind == kind && notice.Fence == fence; });
-        if (g_notices.size() >= MaxNotices) g_notices.erase(g_notices.begin());
-        g_notices.push_back({ kind, fence, rect, sequence, GetTickCount64() });
+        if (g_notices.size() >= MaxNotices)
+        {
+            auto scroll = std::find_if(g_notices.begin(), g_notices.end(), [](const Notice& notice) { return notice.Kind == EventKind::ScrollChanged; });
+            g_notices.erase(scroll != g_notices.end() ? scroll : g_notices.begin());
+        }
+        g_notices.push_back({ kind, fence, rect, sequence, GetTickCount64(), serial });
         if (g_notices.size() == 1) { g_noticeTries = 0; SetTimer(g_list, NoticeTimer, 100, nullptr); }
     }
 
@@ -258,7 +266,7 @@ namespace
             Notice& next = g_notices.front();
             // A retry waits at most 20 ms, so a busy controller costs Explorer's desktop thread little. A report is given up
             // after about five seconds; the controller then gets the next publication.
-            if (!SendEvent(next.Kind, next.Fence, next.Rect, POINT{ static_cast<LONG>(next.Sequence), 0 }, {}, 20)
+            if (!SendEvent(next.Kind, next.Fence, next.Rect, POINT{ static_cast<LONG>(next.Sequence), next.Serial }, {}, 20)
                 && GetTickCount64() - next.Since < NoticeLifetime)
             {
                 // 100, 200, 400 and then 800 ms between tries.

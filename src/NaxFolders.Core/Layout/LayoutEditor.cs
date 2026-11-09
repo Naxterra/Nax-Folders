@@ -112,6 +112,14 @@ public static class LayoutEditor
     public static void RenameItem(DesktopLayout layout, string oldId, string newId)
     {
         if (string.Equals(oldId, newId, StringComparison.Ordinal)) return;
+        // No file had the new name when the rename happened, so an entry under it belongs to a file that is gone (it is
+        // remembered for a month). It gives way, so the renamed item keeps its own place and is never listed twice.
+        if (!string.Equals(oldId, newId, StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (FenceTab tab in layout.Fences.SelectMany(fence => fence.Tabs)) tab.Items.RemoveAll(id => string.Equals(id, newId, StringComparison.OrdinalIgnoreCase));
+            foreach (Arrangement arrangement in layout.Arrangements.Values) arrangement.Icons.Remove(newId);
+            layout.KnownItems.Remove(newId);
+        }
         foreach (Fence fence in layout.Fences)
         {
             foreach (FenceTab tab in fence.Tabs)
@@ -128,24 +136,19 @@ public static class LayoutEditor
     }
 
     /// <summary>
-    /// Undo and redo restore fences and placements, not which files exist or what they are called now. This applies the
-    /// renames made since then again, in order, and keeps every item already seen known, so a restored layout neither
-    /// drops a renamed item from its fence nor sorts known items again as if they were new.
+    /// Undo and redo restore fences and placements, not which files exist or what they are called now. The caller passes
+    /// exactly the renames made after the restored state was taken; they are applied again in order. Every item already
+    /// seen stays known, and items the current layout has forgotten stay forgotten, so a restored layout neither drops a
+    /// renamed item from its fence, nor sorts known items again as new, nor brings back items that a later sync would
+    /// only forget again.
     /// </summary>
-    public static void KeepIdentities(DesktopLayout restored, IReadOnlyDictionary<string, DateTime> known, IEnumerable<(string OldId, string NewId)> renames)
+    public static void KeepIdentities(DesktopLayout restored, IReadOnlyDictionary<string, DateTime> known, IEnumerable<(string OldId, string NewId)> renamesSince, DateTime now)
     {
-        // A restored state from after a rename already holds the new name, and its old name may belong to a new file by
-        // now. Such a rename is skipped, so it never turns that file into a second copy of the renamed one.
-        foreach (var (oldId, newId) in renames)
-            if (!Mentions(restored, newId)) RenameItem(restored, oldId, newId);
+        foreach (var (oldId, newId) in renamesSince) RenameItem(restored, oldId, newId);
         foreach (var (id, seen) in known)
             if (!restored.KnownItems.TryGetValue(id, out DateTime kept) || kept < seen) restored.KnownItems[id] = seen;
+        ForgetMissingItems(restored, known.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase), now);
     }
-
-    private static bool Mentions(DesktopLayout layout, string id) =>
-        layout.KnownItems.ContainsKey(id)
-        || layout.Fences.Any(fence => fence.Tabs.Any(tab => tab.Items.Contains(id, StringComparer.OrdinalIgnoreCase)))
-        || layout.Arrangements.Values.Any(arrangement => arrangement.Icons.ContainsKey(id));
 
     /// <summary>
     /// Stretches every loose icon position to a new grid cell size, measured from the icon area's corner of its

@@ -119,6 +119,61 @@ internal static class LayoutTests
             LayoutEditor.RenameItem(layout, "Fresh.txt", "Gone.txt");
             Check.Equal("1,3", a.Tabs[0].Items, "a deleted file's leftover entry kept its fence for a new file");
         }));
+        tests.Add(("LayoutTests.cs", "rename_back_and_name_swap_keep_every_files_place", "Renaming a file and straight back, and swapping two names through a temporary name, keep every file in its own fence.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out Fence b);
+            var names = new DesktopNames();
+            names.Reset(["1", "2", "3", "4", "5"]);
+            DateTime now = new(2026, 6, 1);
+            Rename(layout, names, "1", "x", now);
+            Rename(layout, names, "x", "1", now);
+            Check.Equal("1,2,3", a.Tabs[0].Items, "renaming a file and back threw it out of its fence");
+            Rename(layout, names, "2", "t", now);
+            Rename(layout, names, "4", "2", now);
+            Rename(layout, names, "t", "4", now);
+            Check.Equal("1,4,3", a.Tabs[0].Items, "the file first called 2 lost its place in a name swap");
+            Check.Equal("2,5", b.Tabs[0].Items, "the file first called 4 lost its place in a name swap");
+        }));
+        tests.Add(("LayoutTests.cs", "safe_save_keeps_place_without_any_explorer_reading", "When no icon reading exists yet, a save that renames a temporary file over the original still keeps the original in its fence, because the names come from the folder listing.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out _);
+            var names = new DesktopNames();
+            names.Reset(["1", "2", "3"]);
+            names.Created("2.tmp");
+            Rename(layout, names, "2.tmp", "2", new DateTime(2026, 6, 1));
+            Check.Equal("1,2,3", a.Tabs[0].Items, "the saved file lost its place");
+        }));
+        tests.Add(("LayoutTests.cs", "rename_onto_a_name_deleted_since_the_last_reading_keeps_the_renamed_files_place", "A file renamed to the name of a file deleted a moment earlier keeps its own fence, and the deleted file's entry gives way.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out Fence b);
+            var names = new DesktopNames();
+            names.Reset(["1", "2", "3", "4", "5"]);
+            DateTime now = new(2026, 6, 1);
+            Delete(layout, names, "2", now);
+            Rename(layout, names, "4", "2", now);
+            Check.Equal("1,3", a.Tabs[0].Items, "the deleted file's entry kept its fence");
+            Check.Equal("2,5", b.Tabs[0].Items, "the renamed file lost its own place");
+        }));
+        tests.Add(("LayoutTests.cs", "save_through_a_backup_copy_gives_the_original_its_place_back", "A save that renames the original to a backup, renames a new file to the original name and deletes the backup leaves the file in its fence, but only within the short backup window.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out _);
+            layout.Arrangements["one"] = new Arrangement();
+            var names = new DesktopNames();
+            names.Reset(["1", "2", "3"]);
+            DateTime now = new(2026, 6, 1);
+            Rename(layout, names, "2", "~WRL0001.tmp", now);
+            names.Created("~WRD0002.tmp");
+            layout.Arrangements["one"].Icons["~WRD0002.tmp"] = new IconPlacement { X = 7 };
+            Rename(layout, names, "~WRD0002.tmp", "2", now);
+            Delete(layout, names, "~WRL0001.tmp", now.AddSeconds(1));
+            Check.Equal("1,2,3", a.Tabs[0].Items, "the saved file did not get its fence place back");
+            Check.That(!layout.Arrangements["one"].Icons.ContainsKey("2"), "the temporary file's loose position stayed on the saved file");
+            // A rename followed by a new file and a deletion long after is a user's own work, not a save.
+            Rename(layout, names, "3", "old", now);
+            names.Created("3");
+            Delete(layout, names, "old", now + DesktopNames.BackupWindow + TimeSpan.FromSeconds(1));
+            Check.Equal("1,2,old", a.Tabs[0].Items, "a deletion outside the backup window moved a place to another file");
+        }));
         tests.Add(("LayoutTests.cs", "undo_does_not_bring_back_forgotten_items", "A state restored by undo forgets the items the current layout has already forgotten, so the next sync does not forget them again.", () =>
         {
             DesktopLayout layout = TwoFences(out Fence a, out _);
@@ -266,6 +321,15 @@ internal static class LayoutTests
             LayoutEditor.SortTab(tab, items.ToDictionary(item => item.Id), ItemOrder.Name, StringComparer.CurrentCultureIgnoreCase);
             Check.Equal($"{items[1].Id},{items[2].Id},{items[0].Id}", tab.Items, "sorted");
         }));
+    }
+
+    // These two do what the controller's folder watcher does for each event.
+    private static void Rename(DesktopLayout layout, DesktopNames names, string oldId, string newId, DateTime at) =>
+        LayoutEditor.RenameItem(layout, oldId, newId, names.Renamed(oldId, newId, at));
+
+    private static void Delete(DesktopLayout layout, DesktopNames names, string id, DateTime at)
+    {
+        if (names.Deleted(id, at) is { } restore && LayoutEditor.HasPlace(layout, restore.OldId)) LayoutEditor.RenameItem(layout, restore.OldId, restore.NewId, false);
     }
 
     private static DesktopLayout TwoFences(out Fence a, out Fence b)

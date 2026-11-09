@@ -140,6 +140,11 @@ public static class LayoutEditor
         if (layout.KnownItems.Remove(oldId, out DateTime seen)) layout.KnownItems[newId] = seen;
     }
 
+    /// <summary>Tells whether the layout keeps the item in a fence or at a loose position.</summary>
+    public static bool HasPlace(DesktopLayout layout, string id) =>
+        layout.Fences.SelectMany(fence => fence.Tabs).Any(tab => tab.Items.Contains(id, StringComparer.OrdinalIgnoreCase))
+        || layout.Arrangements.Values.Any(arrangement => arrangement.Icons.Keys.Contains(id, StringComparer.OrdinalIgnoreCase));
+
     /// <summary>Removes every trace of an item from the layout: fence tabs, loose positions and history.</summary>
     private static void Remove(DesktopLayout layout, string id)
     {

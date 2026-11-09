@@ -65,6 +65,7 @@ internal sealed class DesktopController
     /// before it was taken, and a restored state gets exactly the renames made after that.
     /// </summary>
     private readonly List<(long Number, string OldId, string NewId, bool ReplacesExisting)> _renames = [];
+    private readonly DesktopNames _names = new();
     private long _renameCount;
     private bool _autoArrangeShown;
     private readonly DateTime _startedAt = DateTime.Now;
@@ -434,28 +435,31 @@ internal sealed class DesktopController
 
     private void StartWatchers()
     {
-        string user = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-        string common = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
-        foreach (string folder in new[] { user, common }.Distinct(StringComparer.OrdinalIgnoreCase))
+        // Events are handled on this thread, so the ones that arrive while the folders are listed apply after the listing.
+        foreach (string folder in DesktopFolders())
         {
-            if (!Directory.Exists(folder)) continue;
             try
             {
                 var watcher = new FileSystemWatcher(folder) { IncludeSubdirectories = false, NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName };
-                watcher.Created += (_, _) => _ui.BeginInvoke(() => { _nativeSnapshot = null; Restart(_syncTimer); });
-                watcher.Deleted += (_, _) => _ui.BeginInvoke(() => { _nativeSnapshot = null; Restart(_syncTimer); });
+                watcher.Created += (_, e) => _ui.BeginInvoke(() => { _names.Created(e.FullPath); _nativeSnapshot = null; Restart(_syncTimer); });
+                watcher.Deleted += (_, e) => _ui.BeginInvoke(() =>
+                {
+                    // A save through a backup copy moved the original's place to the backup name; it goes back.
+                    if (_names.Deleted(e.FullPath, DateTime.UtcNow) is { } restore && LayoutEditor.HasPlace(_layout, restore.OldId))
+                        ApplyRename(restore.OldId, restore.NewId, false);
+                    _nativeSnapshot = null;
+                    Restart(_syncTimer);
+                });
                 watcher.Renamed += (_, e) => _ui.BeginInvoke(() =>
                 {
                     _nativeSnapshot = null;
-                    // A file with the new name was on the desktop at the last reading: the rename replaced it, as an
-                    // editor's safe save does, and that file keeps its place.
-                    bool replacesExisting = _snapshot?.Positions.ContainsKey(e.FullPath) == true;
-                    LayoutEditor.RenameItem(_layout, e.OldFullPath, e.FullPath, replacesExisting);
-                    _renames.Add((++_renameCount, e.OldFullPath, e.FullPath, replacesExisting));
-                    TrimRenames();
-                    ScheduleSave();
+                    // A rename onto a name that exists replaced that file, as an editor's safe save does, and the file
+                    // keeps its place.
+                    ApplyRename(e.OldFullPath, e.FullPath, _names.Renamed(e.OldFullPath, e.FullPath, DateTime.UtcNow));
                     Restart(_syncTimer);
                 });
+                // Lost events leave the list of names wrong, so it is read again.
+                watcher.Error += (_, _) => _ui.BeginInvoke(ListDesktopNames);
                 watcher.EnableRaisingEvents = true;
                 _watchers.Add(watcher);
             }
@@ -464,6 +468,30 @@ internal sealed class DesktopController
                 Log.Write($"Watching {folder} failed: {ex.Message}");
             }
         }
+        ListDesktopNames();
+    }
+
+    private static IEnumerable<string> DesktopFolders() =>
+        new[] { Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory) }
+            .Where(folder => folder.Length > 0 && Directory.Exists(folder)).Distinct(StringComparer.OrdinalIgnoreCase);
+
+    private void ListDesktopNames()
+    {
+        var names = new List<string>();
+        foreach (string folder in DesktopFolders())
+        {
+            try { names.AddRange(Directory.EnumerateFileSystemEntries(folder)); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Log.Write($"Listing {folder} failed: {ex.Message}"); }
+        }
+        _names.Reset(names);
+    }
+
+    private void ApplyRename(string oldId, string newId, bool replacesExisting)
+    {
+        LayoutEditor.RenameItem(_layout, oldId, newId, replacesExisting);
+        _renames.Add((++_renameCount, oldId, newId, replacesExisting));
+        TrimRenames();
+        ScheduleSave();
     }
 
     // ---------------------------------------------------------------- layout state

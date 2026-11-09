@@ -112,8 +112,11 @@ public static class LayoutEditor
     public static void RenameItem(DesktopLayout layout, string oldId, string newId)
     {
         if (string.Equals(oldId, newId, StringComparison.Ordinal)) return;
-        // No file had the new name when the rename happened, so an entry under it belongs to a file that is gone (it is
-        // remembered for a month). It gives way, so the renamed item keeps its own place and is never listed twice.
+        // A rename from a name the layout does not know changes nothing. That is also how an editor saves a file safely:
+        // it writes a temporary file and renames it over the original, which keeps the original's place.
+        if (!Mentions(layout, oldId)) return;
+        // Otherwise an entry under the new name belongs to a file that is gone (it is remembered for a month). It gives
+        // way, so the renamed item keeps its own place and is never listed twice.
         if (!string.Equals(oldId, newId, StringComparison.OrdinalIgnoreCase))
         {
             foreach (FenceTab tab in layout.Fences.SelectMany(fence => fence.Tabs)) tab.Items.RemoveAll(id => string.Equals(id, newId, StringComparison.OrdinalIgnoreCase));
@@ -149,6 +152,11 @@ public static class LayoutEditor
             if (!restored.KnownItems.TryGetValue(id, out DateTime kept) || kept < seen) restored.KnownItems[id] = seen;
         ForgetMissingItems(restored, known.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase), now);
     }
+
+    private static bool Mentions(DesktopLayout layout, string id) =>
+        layout.KnownItems.ContainsKey(id)
+        || layout.Fences.Any(fence => fence.Tabs.Any(tab => tab.Items.Contains(id, StringComparer.OrdinalIgnoreCase)))
+        || layout.Arrangements.Values.Any(arrangement => arrangement.Icons.Keys.Contains(id, StringComparer.OrdinalIgnoreCase));
 
     /// <summary>
     /// Stretches every loose icon position to a new grid cell size, measured from the icon area's corner of its

@@ -103,6 +103,9 @@ internal static class LayoutTests
             b.Tabs[0].Items.Add("note.txt");
             LayoutEditor.RenameItem(layout, "note.txt", "Note.txt");
             Check.Equal("2,5,Note.txt", b.Tabs[0].Items, "a case-only rename removed the item");
+            // An editor saves by renaming a temporary file over the original; the original keeps its place.
+            LayoutEditor.RenameItem(layout, "Note.txt.tmp", "Note.txt");
+            Check.Equal("2,5,Note.txt", b.Tabs[0].Items, "a save through a temporary file removed the saved file from its fence");
         }));
         tests.Add(("LayoutTests.cs", "undo_does_not_bring_back_forgotten_items", "A state restored by undo forgets the items the current layout has already forgotten, so the next sync does not forget them again.", () =>
         {

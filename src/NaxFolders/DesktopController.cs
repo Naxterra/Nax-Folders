@@ -292,6 +292,9 @@ internal sealed class DesktopController
                 // A new attachment counts its drags from one again; messages of earlier ones carry another instance.
                 ResetDrag();
                 _attachFailures = 0;
+                // A module in a new Explorer numbers its reports from one again, possibly before the taskbar message
+                // arrives. Within one Explorer the numbers keep rising, so clearing on every attachment is safe.
+                _takenNotices.Clear(); _takenOrder.Clear();
                 _moduleInstance = e.Top;
                 _hoverExpandedFence = null;
                 Restart(_syncTimer);

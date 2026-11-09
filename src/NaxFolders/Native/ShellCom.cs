@@ -169,6 +169,51 @@ internal interface IFolderView
     void GetSelectionMarkedItem();
     void GetFocusedItem();
     [PreserveSig] int GetItemPosition(IntPtr pidl, out Win32.POINT point);
+    [PreserveSig] int GetSpacing(out Win32.POINT point);
+    [PreserveSig] int GetDefaultSpacing(out Win32.POINT point);
+    [PreserveSig] int GetAutoArrange();
+    [PreserveSig] int SelectItem(int index, uint flags);
+    [PreserveSig] int SelectAndPositionItems(uint count, [MarshalAs(UnmanagedType.LPArray)] IntPtr[] pidls, [MarshalAs(UnmanagedType.LPArray)] Win32.POINT[] points, uint flags);
+}
+
+/// <summary>IFolderView2, declared through GetViewModeAndIconSize; the IFolderView methods come first.</summary>
+[ComImport, Guid("1AF3A467-214F-4298-908E-06B03E0B39F9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IFolderView2
+{
+    void GetCurrentViewMode();
+    void SetCurrentViewMode();
+    void GetFolder();
+    void Item();
+    void ItemCount();
+    void Items();
+    void GetSelectionMarkedItem();
+    void GetFocusedItem();
+    void GetItemPosition();
+    void GetSpacing();
+    void GetDefaultSpacing();
+    void GetAutoArrange();
+    void SelectItem();
+    void SelectAndPositionItems();
+    void SetGroupBy();
+    void GetGroupBy();
+    void SetViewProperty();
+    void GetViewProperty();
+    void SetTileViewProperties();
+    void SetExtendedTileViewProperties();
+    void SetText();
+    void SetCurrentFolderFlags();
+    [PreserveSig] int GetCurrentFolderFlags(out uint flags);
+    void GetSortColumnCount();
+    void SetSortColumns();
+    void GetSortColumns();
+    void GetItem();
+    void GetVisibleItem();
+    void GetSelectedItem();
+    void GetSelection();
+    void GetSelectionState();
+    void InvokeVerbOnSelection();
+    void SetViewModeAndIconSize();
+    [PreserveSig] int GetViewModeAndIconSize(out uint mode, out int iconSize);
 }
 
 internal static class ShellNative

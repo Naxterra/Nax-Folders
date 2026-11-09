@@ -95,11 +95,13 @@ internal static class Loc
 
     // Notifications.
     public static string WelcomeTitle => T("Nax-Folders is running", "Nax-Folders läuft");
-    public static string WelcomeText => T("Right-click the desktop to create a fence, or choose \"Organize desktop automatically\".", "Klicken Sie mit der rechten Maustaste auf den Desktop, um einen Bereich anzulegen, oder wählen Sie \"Desktop automatisch ordnen\".");
+    public static string WelcomeText => T("Draw a rectangle on the empty desktop to create a fence, or use the Nax-Folders icon in the notification area.", "Ziehen Sie auf dem freien Desktop einen Rahmen, um einen Bereich anzulegen, oder nutzen Sie das Nax-Folders-Symbol im Infobereich.");
     public static string ProblemTitle => T("Nax-Folders layout", "Nax-Folders-Anordnung");
     public static string LayoutUnreadable => T("The layout file could not be read, so Nax-Folders will not save changes until it is restarted. Close the program that holds the file and restart Nax-Folders.", "Die Anordnungsdatei konnte nicht gelesen werden. Nax-Folders speichert deshalb bis zum Neustart keine Änderungen. Schließen Sie das Programm, das die Datei geöffnet hat, und starten Sie Nax-Folders neu.");
     public static string LayoutRestored(string copy) => T($"The layout file was damaged. The last good copy was loaded, and the damaged file was kept as {copy}.", $"Die Anordnungsdatei war beschädigt. Die letzte gute Kopie wurde geladen, und die beschädigte Datei wurde als {copy} aufbewahrt.");
     public static string LayoutDamaged(string copy) => T($"The layout file was damaged and no backup could be used. The damaged file was kept as {copy}, and an empty layout was started.", $"Die Anordnungsdatei war beschädigt, und keine Sicherung war nutzbar. Die beschädigte Datei wurde als {copy} aufbewahrt, und eine leere Anordnung wurde begonnen.");
+    public static string AttachFailed => T("Nax-Folders could not connect to Explorer's desktop, so the fences are not shown. Restarting Nax-Folders may help; details are in the log.", "Nax-Folders konnte sich nicht mit dem Explorer-Desktop verbinden, daher werden keine Bereiche angezeigt. Ein Neustart von Nax-Folders kann helfen; Einzelheiten stehen im Protokoll.");
+    public static string ModuleBlocked => T("Explorer restarted twice right after Nax-Folders connected to it, so Nax-Folders stays disconnected until it is started again. Your icons are all visible.", "Explorer wurde kurz nach dem Verbinden zweimal neu gestartet. Nax-Folders bleibt deshalb bis zum nächsten Start getrennt. Alle Symbole sind sichtbar.");
     public static string SaveFailed => T("Nax-Folders could not save the layout. It will try again with the next change.", "Nax-Folders konnte die Anordnung nicht speichern. Beim nächsten Ändern versucht es das erneut.");
 
     // Rules window.
@@ -134,4 +136,11 @@ internal static class Loc
     public static string SnapToGrid => T("Align loose icons to a grid", "Lose Symbole an einem Raster ausrichten");
     public static string DesktopIconSize => T("Icon size", "Symbolgröße");
     public static string OpenDataFolder => T("Open data folder", "Datenordner öffnen");
+    public static string SeparateAppsAndGames => T("Separate apps and games", "Apps und Spiele trennen");
+    public static string AutoCategories => T("Recognize and sort new apps and games automatically", "Neue Apps und Spiele automatisch erkennen und einsortieren");
+    public static string OledMode => T("OLED mode: dark colors, fade after 1 minute, hide after 90 seconds", "OLED-Modus: dunkle Farben, nach 1 Minute abdunkeln, nach 90 Sekunden ausblenden");
+    public static string OledExplanation => T("Fences and desktop icons return when you move the mouse or press a key. Wallpaper and taskbar are controlled by Windows.", "Bereiche und Desktop-Symbole kehren bei Mausbewegung oder Tastendruck zurück. Hintergrundbild und Taskleiste werden von Windows gesteuert.");
+    public static string BeforeCategorizing => T("Before separating apps and games", "Vor dem Trennen von Apps und Spielen");
+    public static string CategoryName(ItemCategory category) => category switch { ItemCategory.Apps => T("Apps", "Apps"), ItemCategory.Games => T("Games", "Spiele"), _ => T("Any category", "Jede Kategorie") };
+    public static string RuleCategory => T("Recognized category", "Erkannte Kategorie");
 }

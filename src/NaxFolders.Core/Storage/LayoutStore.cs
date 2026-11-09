@@ -18,7 +18,7 @@ public enum LoadStatus
     /// <summary>The layout file and its backup were both unusable. A copy of the damaged file was kept and an empty layout started.</summary>
     Damaged,
 
-    /// <summary>The layout file exists but could not be read (for example, it is locked). Nothing will be saved over it.</summary>
+    /// <summary>The layout file or a needed backup could not be read (for example, it is locked). Saves are refused.</summary>
     Unreadable,
 }
 
@@ -34,40 +34,50 @@ public sealed class LayoutStore(string path)
     public string FilePath { get; } = path;
     public string BackupPath => FilePath + ".bak";
     private string TempPath => FilePath + ".tmp";
+    private bool _preserveBackup;
 
     /// <summary>True after a load found a file it could not read. Saves are then refused.</summary>
     public bool IsReadOnly { get; private set; }
 
     public LoadResult Load()
     {
-        IsReadOnly = false;
-        if (!File.Exists(FilePath))
-        {
-            // Only a backup is left, for example after the user deleted the main file by hand.
-            if (File.Exists(BackupPath) && TryRead(BackupPath, out DesktopLayout? fromBackup, out _) == ReadOutcome.Ok)
-                return new LoadResult(LoadStatus.RestoredFromBackup, fromBackup!);
-            return new LoadResult(LoadStatus.New, new DesktopLayout());
-        }
-
-        switch (TryRead(FilePath, out DesktopLayout? layout, out string? error))
+        // Refuse saves until loading has completed, including when an unexpected read/repair failure escapes.
+        IsReadOnly = true;
+        _preserveBackup = false;
+        ReadOutcome main = TryRead(FilePath, out DesktopLayout? layout, out string? error);
+        switch (main)
         {
             case ReadOutcome.Ok:
+                IsReadOnly = false;
                 return new LoadResult(LoadStatus.Loaded, layout!);
             case ReadOutcome.Unreadable:
-                IsReadOnly = true;
                 return new LoadResult(LoadStatus.Unreadable, new DesktopLayout(), Error: error);
         }
 
-        string? copy = KeepDamagedCopy();
-        if (copy is null)
+        string? copy = main == ReadOutcome.Damaged ? KeepDamagedCopy(FilePath) : null;
+        if (main == ReadOutcome.Damaged && copy is null)
         {
             // Without a copy of the damaged file, overwriting it could lose the user's layout for good.
-            IsReadOnly = true;
             return new LoadResult(LoadStatus.Unreadable, new DesktopLayout(), Error: error);
         }
-        if (File.Exists(BackupPath) && TryRead(BackupPath, out DesktopLayout? backup, out _) == ReadOutcome.Ok)
+
+        ReadOutcome backupOutcome = TryRead(BackupPath, out DesktopLayout? backup, out string? backupError);
+        if (backupOutcome == ReadOutcome.Unreadable)
+            return new LoadResult(LoadStatus.Unreadable, new DesktopLayout(), copy, backupError);
+        if (backupOutcome == ReadOutcome.Damaged)
+        {
+            string? backupCopy = KeepDamagedCopy(BackupPath);
+            if (backupCopy is null) return new LoadResult(LoadStatus.Unreadable, new DesktopLayout(), copy, backupError);
+            copy ??= backupCopy;
+        }
+
+        IsReadOnly = false;
+        // The first repaired save must not rotate a corrupt main file over the recovery backup.
+        _preserveBackup = true;
+        if (backupOutcome == ReadOutcome.Ok)
             return new LoadResult(LoadStatus.RestoredFromBackup, backup!, copy, error);
-        return new LoadResult(LoadStatus.Damaged, new DesktopLayout(), copy, error);
+        return new LoadResult(main == ReadOutcome.Missing && backupOutcome == ReadOutcome.Missing ? LoadStatus.New : LoadStatus.Damaged,
+            new DesktopLayout(), copy, error ?? backupError);
     }
 
     /// <summary>Writes the layout atomically. Returns false when the store is read-only.</summary>
@@ -82,14 +92,16 @@ public sealed class LayoutStore(string path)
             stream.Write(bytes);
             stream.Flush(flushToDisk: true);
         }
-        if (File.Exists(FilePath)) File.Replace(TempPath, FilePath, BackupPath, ignoreMetadataErrors: true);
+        if (File.Exists(FilePath)) File.Replace(TempPath, FilePath, _preserveBackup ? null : BackupPath, ignoreMetadataErrors: true);
         else File.Move(TempPath, FilePath);
+        _preserveBackup = false;
         return true;
     }
 
     private enum ReadOutcome
     {
         Ok,
+        Missing,
         Damaged,
         Unreadable,
     }
@@ -102,6 +114,10 @@ public sealed class LayoutStore(string path)
         try
         {
             json = File.ReadAllText(file, Encoding.UTF8);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return ReadOutcome.Missing;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -120,19 +136,20 @@ public sealed class LayoutStore(string path)
         }
     }
 
-    /// <summary>Copies the damaged file to layout.damaged-yyyyMMdd-HHmmss.json, never over an earlier copy.</summary>
-    private string? KeepDamagedCopy()
+    /// <summary>Archives a damaged main file or backup under its own dated name, never over an earlier copy.</summary>
+    private string? KeepDamagedCopy(string file)
     {
         string folder = Path.GetDirectoryName(Path.GetFullPath(FilePath))!;
         string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+        string prefix = file == BackupPath ? "layout.backup.damaged" : "layout.damaged";
         for (int attempt = 0; attempt < 100; attempt++)
         {
-            string name = attempt == 0 ? $"layout.damaged-{stamp}.json" : $"layout.damaged-{stamp}-{attempt}.json";
+            string name = attempt == 0 ? $"{prefix}-{stamp}.json" : $"{prefix}-{stamp}-{attempt}.json";
             string target = Path.Combine(folder, name);
             if (File.Exists(target)) continue;
             try
             {
-                File.Copy(FilePath, target, overwrite: false);
+                File.Copy(file, target, overwrite: false);
                 return target;
             }
             catch (IOException) when (File.Exists(target))

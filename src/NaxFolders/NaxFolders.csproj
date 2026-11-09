@@ -20,6 +20,18 @@
     <NoWarn>$(NoWarn);SYSLIB1096;CA1416</NoWarn>
   </PropertyGroup>
 
+  <!-- The Explorer module is native C++; it is built by scripts\build-shell.ps1 when its sources changed. -->
+  <PropertyGroup>
+    <ShellModuleSource>$(MSBuildThisFileDirectory)..\NaxFolders.Shell\</ShellModuleSource>
+    <ShellModule>$(ShellModuleSource)bin\x64\Release\NaxFolders.Shell.dll</ShellModule>
+  </PropertyGroup>
+  <Target Name="BuildShellModule" BeforeTargets="BeforeBuild" Inputs="$(ShellModuleSource)NaxFolders.Shell.cpp;$(ShellModuleSource)Protocol.h;$(ShellModuleSource)IconSurface.h;$(ShellModuleSource)PreviewPacer.h;$(ShellModuleSource)EdgeSnapping.h" Outputs="$(ShellModule)">
+    <Exec Command="pwsh -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\..\scripts\build-shell.ps1&quot;" />
+  </Target>
+  <ItemGroup>
+    <None Include="$(ShellModule)" Link="NaxFolders.Shell.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
+
   <ItemGroup>
     <Using Include="System.IO" />
     <ProjectReference Include="..\NaxFolders.Core\NaxFolders.Core.csproj" />

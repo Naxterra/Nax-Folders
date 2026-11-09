@@ -72,6 +72,28 @@ internal static class LayoutTests
             Check.That(!arrangement.Icons.ContainsKey("x") && !arrangement.Icons.ContainsKey("y") && arrangement.Icons.ContainsKey("z"), "only the moved icons lose their loose position");
             Check.That(arrangement.Fences[drawn.Id].X == 10 && arrangement.Fences[drawn.Id].Y == 20, "placed where it was drawn");
         }));
+        tests.Add(("LayoutTests.cs", "rename_with_hidden_extension_keeps_the_extension", "Renaming a file whose extension Explorer hides keeps the extension, while shown extensions and folders take the name as typed.", () =>
+        {
+            Check.That(ItemNames.RenameTarget(@"C:\Desk\invoice.pdf", "invoice", "report", isFolder: false) == "report.pdf", "hidden extension must be kept");
+            Check.That(ItemNames.RenameTarget(@"C:\Desk\invoice.pdf", "invoice.pdf", "report.txt", isFolder: false) == "report.txt", "a shown extension is taken as typed");
+            Check.That(ItemNames.RenameTarget(@"C:\Desk\Game.lnk", "Game", "Spiel", isFolder: false) == "Spiel.lnk", "a shortcut keeps .lnk");
+            Check.That(ItemNames.RenameTarget(@"C:\Desk\v1.2", "v1.2", "v1.3", isFolder: true) == "v1.3", "a folder with a dot is taken as typed");
+            Check.That(ItemNames.RenameTarget(@"C:\Desk\README", "README", "NOTES", isFolder: false) == "NOTES", "a file without extension is taken as typed");
+        }));
+        tests.Add(("LayoutTests.cs", "bigger_icons_stretch_the_grid_and_free_icons_that_no_longer_fit", "Switching to bigger icons moves loose icons apart by the new cell size, and icons pushed off the screen lose their position.", () =>
+        {
+            MonitorInfo monitor = Check.Monitor(0, 0, 1000, 700, primary: true, taskbar: 0);
+            var arrangement = new Arrangement { Monitors = [monitor] };
+            arrangement.Icons["a"] = new IconPlacement { Monitor = monitor.Key, X = 6, Y = 6 };
+            arrangement.Icons["b"] = new IconPlacement { Monitor = monitor.Key, X = 6, Y = 6 + 90 };
+            arrangement.Icons["c"] = new IconPlacement { Monitor = monitor.Key, X = 6, Y = 6 + 6 * 90 };
+            var layout = new DesktopLayout();
+            layout.Arrangements["one"] = arrangement;
+            IReadOnlyList<string> dropped = LayoutEditor.RescaleIconGrid(layout, 80, 90, 128, 140, margin: 6);
+            Check.That(arrangement.Icons["a"].Y == 6 && arrangement.Icons["b"].Y == 6 + 140, $"b must move one new cell down, got {arrangement.Icons["b"].Y}");
+            Check.Equal("c", dropped, "icons off the screen");
+            Check.That(!arrangement.Icons.ContainsKey("c"), "c lost its position");
+        }));
         tests.Add(("LayoutTests.cs", "merge_stacks_tabs_and_rules_follow", "Merging a fence into another adds its tabs there, and rules for the merged fence follow their tab.", () =>
         {
             DesktopLayout layout = TwoFences(out Fence a, out Fence b);

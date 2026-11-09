@@ -1,0 +1,259 @@
+#pragma once
+#include <memory>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include <string>
+#include <cstring>
+
+namespace nax
+{
+    class PresentationSurface
+    {
+        HBITMAP bitmap_ = nullptr;
+        HGDIOBJ old_ = nullptr;
+        bool checked_ = false;
+    public:
+        HDC Dc = nullptr;
+        int Width, Height;
+        bool Usable = false;
+        PresentationSurface(HDC reference, int width, int height) : Width(width), Height(height)
+        {
+            Dc = CreateCompatibleDC(reference); bitmap_ = CreateCompatibleBitmap(reference, width, height);
+            if (Dc && bitmap_) old_ = SelectObject(Dc, bitmap_);
+        }
+        ~PresentationSurface() { if (old_) SelectObject(Dc, old_); if (bitmap_) DeleteObject(bitmap_); if (Dc) DeleteDC(Dc); }
+        PresentationSurface(const PresentationSurface&) = delete;
+        PresentationSurface& operator=(const PresentationSurface&) = delete;
+        bool Valid() const { return Dc && bitmap_ && old_; }
+        void Update(HDC reference, HDC source, const DWORD* pixels)
+        {
+            Usable = false;
+            if (!Valid() || !BitBlt(Dc, 0, 0, Width, Height, source, 0, 0, SRCCOPY)) return;
+            if (!checked_)
+            {
+                GdiFlush();
+                int row = -1;
+                for (int y = 0; y < Height && row < 0; y += (std::max)(1, Height / 32))
+                    for (int x = 0; x < Width; x++)
+                    { DWORD alpha = pixels[static_cast<size_t>(y) * Width + x] >> 24; if (alpha > 0 && alpha < 255) { row = y; break; } }
+                if (row < 0) return;
+                std::vector<DWORD> line(Width);
+                BITMAPINFO info = {}; info.bmiHeader = {sizeof(BITMAPINFOHEADER), Width, -Height, 1, 32, BI_RGB, 0, 0, 0, 0, 0};
+                SelectObject(Dc, old_);
+                int read = GetDIBits(reference, bitmap_, Height - 1 - row, 1, line.data(), &info, DIB_RGB_COLORS);
+                SelectObject(Dc, bitmap_);
+                if (read != 1 || !std::equal(line.begin(), line.end(), pixels + static_cast<size_t>(row) * Width)) return;
+                checked_ = true;
+            }
+            Usable = true;
+        }
+    };
+    // Owns only pixels painted by Explorer, with no fence background baked into them. Stable item identities keep
+    // these pixels with the right icon when indexes or positions change. Explorer remains responsible for drawing
+    // thumbnails, labels, selection, focus and overlays; this buffer preserves items that it elects not to redraw.
+    class ArgbSurface
+    {
+        HBITMAP bitmap_ = nullptr;
+        HGDIOBJ old_ = nullptr;
+    public:
+        HDC Dc = nullptr;
+        DWORD* Pixels = nullptr;
+        int Width = 0, Height = 0;
+        ArgbSurface(int width, int height) : Width(width), Height(height)
+        {
+            BITMAPINFO info = {};
+            info.bmiHeader = { sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB, 0, 0, 0, 0, 0 };
+            Dc = CreateCompatibleDC(nullptr);
+            bitmap_ = CreateDIBSection(Dc, &info, DIB_RGB_COLORS, reinterpret_cast<void**>(&Pixels), nullptr, 0);
+            if (Dc && bitmap_) old_ = SelectObject(Dc, bitmap_);
+        }
+        ~ArgbSurface() { if (old_) SelectObject(Dc, old_); if (bitmap_) DeleteObject(bitmap_); if (Dc) DeleteDC(Dc); }
+        ArgbSurface(const ArgbSurface&) = delete;
+        ArgbSurface& operator=(const ArgbSurface&) = delete;
+        bool Valid() const { return Dc && Pixels && old_; }
+        void Clear() { GdiFlush(); ZeroMemory(Pixels, static_cast<size_t>(Width) * Height * sizeof(DWORD)); }
+    };
+
+    class IconSurface
+    {
+        struct Slot { std::string Id; int Index; RECT Rect; bool Hidden; };
+        std::unordered_map<std::string, std::unique_ptr<ArgbSurface>> icons_;
+        std::vector<Slot> slots_;
+        std::unique_ptr<ArgbSurface> frame_;
+        std::unique_ptr<PresentationSurface> presentation_;
+        std::vector<RECT> presentationAreas_;
+
+        void CopyIcon(const Slot& slot, HDC dc)
+        {
+            auto found = icons_.find(slot.Id);
+            if (found == icons_.end()) return;
+            RECT clip = {}, copy = {};
+            if (GetClipBox(dc, &clip) == NULLREGION || !IntersectRect(&copy, &clip, &slot.Rect)) return;
+            int saved = SaveDC(found->second->Dc);
+            HRGN region = CreateRectRgn(0, 0, 0, 0);
+            if (GetClipRgn(dc, region) == 1)
+            {
+                OffsetRgn(region, -slot.Rect.left, -slot.Rect.top);
+                SelectClipRgn(found->second->Dc, region);
+            }
+            BitBlt(found->second->Dc, copy.left - slot.Rect.left, copy.top - slot.Rect.top,
+                copy.right - copy.left, copy.bottom - copy.top, dc, copy.left, copy.top, SRCCOPY);
+            RestoreDC(found->second->Dc, saved);
+            DeleteObject(region);
+        }
+    public:
+        int LastFailure = 0;
+        bool LastPresentCached = false;
+        void Reset() { icons_.clear(); slots_.clear(); frame_.reset(); presentation_.reset(); presentationAreas_.clear(); }
+        bool Present(HDC dc)
+        {
+            LastPresentCached = false;
+            if (!frame_ || !frame_->Valid()) return false;
+            RECT clip = {}, client = {0, 0, frame_->Width, frame_->Height}, copy = {};
+            int region = GetClipBox(dc, &clip);
+            if (region == NULLREGION) return true;
+            if (region == ERROR || !IntersectRect(&copy, &clip, &client)) return false;
+            // The composed plane is transparent outside fence/icon bounds. Clear that space cheaply, then transfer
+            // only the occupied rectangles instead of uploading the whole monitor bitmap once for every queued icon.
+            if (!PatBlt(dc, copy.left, copy.top, copy.right - copy.left, copy.bottom - copy.top, BLACKNESS)) return false;
+            HDC source = presentation_ && presentation_->Usable ? presentation_->Dc : frame_->Dc;
+            for (const RECT& area : presentationAreas_)
+            {
+                RECT part = {};
+                if (IntersectRect(&part, &copy, &area) && !BitBlt(dc, part.left, part.top, part.right - part.left, part.bottom - part.top,
+                    source, part.left, part.top, SRCCOPY)) return false;
+            }
+            LastPresentCached = source != frame_->Dc;
+            return true;
+        }
+
+        template<typename Hidden, typename Identity>
+        bool Begin(HWND list, HDC dc, Hidden isHidden, Identity identity, bool reuseLayout = false, bool trustLayout = false)
+        {
+            LastFailure = 1;
+            RECT client = {};
+            GetClientRect(list, &client);
+            int width = client.right, height = client.bottom;
+            if (width <= 0 || height <= 0 || static_cast<long long>(width) * height > 64 * 1024 * 1024) return false;
+            if (!frame_ || frame_->Width != width || frame_->Height != height)
+            {
+                frame_ = std::make_unique<ArgbSurface>(width, height);
+                if (!frame_->Valid()) { Reset(); return false; }
+            }
+            int count = static_cast<int>(SendMessageW(list, LVM_GETITEMCOUNT, 0, 0));
+            LastFailure = 2;
+            if (count > 4096) return false;
+            bool reuse = reuseLayout && slots_.size() == static_cast<size_t>(count);
+            if (reuse && !trustLayout)
+            {
+                for (const Slot& slot : slots_)
+                {
+                    RECT rect = { LVIR_BOUNDS, 0, 0, 0 };
+                    if (!SendMessageW(list, LVM_GETITEMRECT, slot.Index, reinterpret_cast<LPARAM>(&rect)) || !EqualRect(&rect, &slot.Rect)) { reuse = false; break; }
+                }
+            }
+            if (reuse) for (Slot& slot : slots_) slot.Hidden = isHidden(slot.Index);
+            else
+            {
+                slots_.clear();
+                std::unordered_set<std::string> alive;
+                long long pixels = 0;
+                for (int index = 0; index < count; index++)
+                {
+                    std::string id = identity(index);
+                    RECT rect = { LVIR_BOUNDS, 0, 0, 0 };
+                    LastFailure = 3;
+                    if (id.empty()) return false;
+                    LastFailure = 4;
+                    if (!SendMessageW(list, LVM_GETITEMRECT, index, reinterpret_cast<LPARAM>(&rect))) return false;
+                    int w = rect.right - rect.left, h = rect.bottom - rect.top;
+                    if (w <= 0 || h <= 0 || w > 1024 || h > 1024) continue;
+                    pixels += static_cast<long long>(w) * h;
+                    if (pixels > 64 * 1024 * 1024) return false;
+                    Slot slot = { id, index, rect, isHidden(index) };
+                    alive.insert(id);
+                    auto& icon = icons_[id];
+                    if (!icon || icon->Width != w || icon->Height != h)
+                    {
+                        icon = std::make_unique<ArgbSurface>(w, h);
+                        if (!icon->Valid()) { Reset(); return false; }
+                        icon->Clear();
+                        CopyIcon(slot, dc);
+                    }
+                    slots_.push_back(slot);
+                }
+                for (auto i = icons_.begin(); i != icons_.end();)
+                    if (!alive.contains(i->first)) i = icons_.erase(i); else ++i;
+            }
+
+            // Restore a pure icon plane before Explorer paints this frame. Changed items can now be repainted without
+            // retaining a previous fence background; unchanged items retain their actual Explorer-rendered pixels.
+            frame_->Clear();
+            BlendIcons(frame_->Dc);
+            BitBlt(dc, 0, 0, width, height, frame_->Dc, 0, 0, SRCCOPY);
+            LastFailure = 0;
+            return true;
+        }
+
+        void BeforeItem(int index, HDC dc)
+        {
+            for (const Slot& slot : slots_)
+            {
+                if (slot.Index != index) continue;
+                // Item drawing starts transparent, so antialiased edges and shadows cannot accumulate alpha.
+                FillRect(dc, &slot.Rect, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+                break;
+            }
+        }
+
+        template<typename Paint>
+        void End(HDC dc, Paint background, BYTE opacity = 255, const std::vector<RECT>& backgroundAreas = {})
+        {
+            if (!frame_) return;
+            for (const Slot& slot : slots_) if (!slot.Hidden) CopyIcon(slot, dc);
+            frame_->Clear();
+            background(frame_->Dc);
+            BlendIcons(frame_->Dc, opacity);
+            presentationAreas_.clear();
+            RECT client = {0, 0, frame_->Width, frame_->Height};
+            auto add = [&](const RECT& source)
+            {
+                RECT area = {}; if (!IntersectRect(&area, &source, &client)) return;
+                for (size_t i = 0; i < presentationAreas_.size();)
+                {
+                    const RECT& previous = presentationAreas_[i];
+                    if (area.left <= previous.right && area.right >= previous.left && area.top <= previous.bottom && area.bottom >= previous.top)
+                    {
+                        UnionRect(&area, &area, &previous); presentationAreas_.erase(presentationAreas_.begin() + i); i = 0;
+                    }
+                    else i++;
+                }
+                presentationAreas_.push_back(area);
+            };
+            for (const RECT& area : backgroundAreas) add(area);
+            if (opacity) for (const Slot& slot : slots_) if (!slot.Hidden) add(slot.Rect);
+            if (!presentation_ || presentation_->Width != frame_->Width || presentation_->Height != frame_->Height)
+                presentation_ = std::make_unique<PresentationSurface>(dc, frame_->Width, frame_->Height);
+            presentation_->Update(dc, frame_->Dc, frame_->Pixels);
+            Present(dc);
+        }
+
+        void BlendIcons(HDC target, BYTE opacity = 255, const RECT* region = nullptr, POINT offset = {})
+        {
+            if (opacity == 0) return;
+            int saved = SaveDC(target);
+            if (region) IntersectClipRect(target, region->left + offset.x, region->top + offset.y, region->right + offset.x, region->bottom + offset.y);
+            BLENDFUNCTION blend = { AC_SRC_OVER, 0, opacity, AC_SRC_ALPHA };
+            for (const Slot& slot : slots_)
+            {
+                if (slot.Hidden) continue;
+                RECT overlap = {};
+                if (region && !IntersectRect(&overlap, region, &slot.Rect)) continue;
+                auto& icon = icons_.at(slot.Id);
+                AlphaBlend(target, slot.Rect.left + offset.x, slot.Rect.top + offset.y, icon->Width, icon->Height, icon->Dc, 0, 0, icon->Width, icon->Height, blend);
+            }
+            RestoreDC(target, saved);
+        }
+    };
+}

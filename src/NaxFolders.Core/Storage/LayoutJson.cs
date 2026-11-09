@@ -33,8 +33,19 @@ public static class LayoutJson
         layout.Settings ??= new LayoutSettings();
         layout.LastSetup ??= "";
         layout.Settings.IconSize = Math.Clamp(layout.Settings.IconSize, 16, 256);
-        layout.KnownItems = new Dictionary<string, DateTime>(
-            (layout.KnownItems ?? []).Where(pair => !string.IsNullOrEmpty(pair.Key)), StringComparer.OrdinalIgnoreCase);
+        var knownItems = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (id, lastSeen) in layout.KnownItems ?? [])
+        {
+            if (string.IsNullOrEmpty(id)) continue;
+            if (!knownItems.TryGetValue(id, out DateTime previous) || lastSeen > previous) knownItems[id] = lastSeen;
+        }
+        layout.KnownItems = knownItems;
+        foreach (SortRule rule in layout.Rules)
+        {
+            rule.Name ??= "";
+            rule.Extensions ??= "";
+            rule.NamePattern ??= "";
+        }
 
         var arrangements = new Dictionary<string, Arrangement>(StringComparer.Ordinal);
         foreach (var (key, arrangement) in layout.Arrangements ?? [])
@@ -86,9 +97,13 @@ public static class LayoutJson
         }
         arrangement.Fences = new Dictionary<Guid, FencePlacement>(
             (arrangement.Fences ?? []).Where(pair => pair.Value is not null && IsFinite(pair.Value)));
-        arrangement.Icons = new Dictionary<string, IconPlacement>(
-            (arrangement.Icons ?? []).Where(pair => !string.IsNullOrEmpty(pair.Key) && pair.Value is not null && double.IsFinite(pair.Value.X) && double.IsFinite(pair.Value.Y)),
-            StringComparer.OrdinalIgnoreCase);
+        var icons = new Dictionary<string, IconPlacement>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (id, placement) in arrangement.Icons ?? [])
+        {
+            if (!string.IsNullOrEmpty(id) && placement is not null && double.IsFinite(placement.X) && double.IsFinite(placement.Y))
+                icons.TryAdd(id, placement);
+        }
+        arrangement.Icons = icons;
         foreach (FencePlacement placement in arrangement.Fences.Values) placement.Monitor ??= "";
         foreach (IconPlacement placement in arrangement.Icons.Values) placement.Monitor ??= "";
     }

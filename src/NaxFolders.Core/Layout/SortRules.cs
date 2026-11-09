@@ -13,6 +13,11 @@ public static class SortRules
         if (!rule.Enabled) return false;
         if (item.Kind == ItemKind.Virtual) return false;
         bool anyCondition = false;
+        if (rule.Category != ItemCategory.None)
+        {
+            anyCondition = true;
+            if (AppCategories.Recognize(item) != rule.Category) return false;
+        }
 
         string[] extensions = rule.Extensions.Split(Separators, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (extensions.Length > 0)
@@ -53,10 +58,12 @@ public static class SortRules
     }
 
     /// <summary>The first enabled rule whose target tab still exists and whose conditions match, or null.</summary>
-    public static (Fence Fence, FenceTab Tab)? FindTarget(DesktopLayout layout, DesktopItem item, DateTime now)
+    public static (Fence Fence, FenceTab Tab)? FindTarget(DesktopLayout layout, DesktopItem item, DateTime now, bool categoriesOnly = false)
     {
         foreach (SortRule rule in layout.Rules)
         {
+            if (categoriesOnly && rule.Category == ItemCategory.None) continue;
+            if (!layout.Settings.AutoCategorizeAppsAndGames && rule.Category != ItemCategory.None && layout.Fences.Any(fence => fence.Id == rule.TargetFence && fence.AutoCategory == rule.Category)) continue;
             if (!Matches(rule, item, now)) continue;
             Fence? fence = layout.Fences.FirstOrDefault(candidate => candidate.Id == rule.TargetFence);
             FenceTab? tab = fence?.Tabs.FirstOrDefault(candidate => candidate.Id == rule.TargetTab && candidate.Kind == TabKind.Items)

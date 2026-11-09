@@ -1,29 +1,32 @@
 # Nax-Folders
 
-A desktop organizer for Windows 10 and 11 in the spirit of Stardock Fences. Nax-Folders groups desktop icons into translucent boxes called fences, and it adds what Fences lacks or charges extra for.
+A desktop organizer for Windows 10 and 11. Nax-Folders groups Explorer's desktop icons into translucent boxes called fences.
 
 ## Features
 
-- **Fences** hold desktop icons in a box with a title bar. They can be moved, resized, colored, made more or less transparent, given their own icon size and rolled up to the title bar with a double-click. A rolled-up fence opens while the mouse is over it.
+- **Fences** can be moved, resized, colored, made more or less transparent and rolled up to the title bar. Rolled-up fences can expand on hover.
+- **Edge and corner snapping** aligns moved fences to nearby monitor work-area edges, including above the taskbar. Icons follow a cached drag preview and keep their fence membership when boxes overlap.
 - **Draw a fence.** Drawing a selection rectangle on the empty desktop offers to create a fence right there, either with the selected loose icons in their desktop order or empty.
-- **Tabs.** A fence can hold several tabs, so related groups share one box. Fences can be stacked into each other as tabs, and a tab can be detached into a fence of its own.
-- **Folder portals.** A tab or fence can show any folder live, such as Downloads or a project folder. Double-clicking a subfolder opens it inside the portal, with a back arrow; Ctrl+double-click opens it in Explorer. Dropping files onto a portal moves or copies them into that folder, exactly like Explorer.
+- **Apps and Games** can be separated using local shortcut targets and game-launch links. Automatic categorization can handle new desktop items, and a layout snapshot is saved before separating existing items.
+- **OLED mode** uses dark fence colors and softer titles, fades fences and desktop icons after one minute of inactivity, and hides them after ninety seconds. Desktop input restores them. Wallpaper and taskbar appearance remain Windows settings.
 - **Sorting rules.** New desktop items go into the right fence by file type, name pattern, kind (files, folders, shortcuts) or age. Rules apply only to new items and to loose icons when asked, so an icon the user placed by hand is never moved again.
 - **Organize desktop automatically** creates fences and rules for the kinds of items on the desktop (programs, folders, documents, pictures, music and videos, archives and installers) and sorts the loose icons into them.
 - **Layouts per monitor setup.** Fence and icon positions are kept separately for each monitor arrangement. Unplugging a monitor or changing the resolution moves fences to sensible places, and the old arrangement comes back when the old setup returns.
 - **Saved layouts** can be stored by name and restored later.
-- **Undo and redo** for every layout change (Ctrl+Z and Ctrl+Y).
+- **Undo and redo** for layout changes through the tray menu.
 - **Quick hide.** A double-click on the empty desktop hides all icons and fences; fences marked "stay visible" remain.
-- **Explorer behaviour is kept.** Items have the full Explorer context menu, drag and drop works with Explorer windows in both directions, Delete, F2, Enter, Alt+Enter, Ctrl+C, Ctrl+X and Ctrl+V work as in Explorer, and the desktop menu keeps the shell's own entries such as New, Display settings and Personalize.
+- **Explorer icons remain real shell items.** Explorer handles their context menus, opening, renaming, clipboard operations and file drag and drop.
 - **First start keeps the arrangement.** The icon positions Explorer used are taken over, so nothing jumps around.
 
 The interface is in German or English, following the Windows display language.
 
+Tab and folder-portal models remain in the core library, but the current native desktop UI does not expose them. Overflow scrolling is not implemented; a fence that cannot grow can stack excess items in its last slot.
+
 ## How it works
 
-Nax-Folders draws the desktop itself. While it runs, it hides the window that draws Explorer's desktop icons and shows the same items in one transparent window per monitor, which sits directly above the wallpaper and below every other window. Nothing is injected into Explorer, and no file is moved or hidden: fences only record which desktop item belongs where.
+A native C++ module runs on Explorer's desktop thread and draws fences behind Explorer's own icons. The WPF controller manages layout, settings, categorization and synchronization. Layout changes reposition desktop icons without moving or renaming their files.
 
-Explorer's "Show desktop icons" setting is never changed. Hiding the icon window is not stored anywhere, so Explorer shows its icons again by itself after a restart. When Nax-Folders ends, it shows them again at once. A small watcher process does the same if Nax-Folders is killed or crashes, and the uninstaller does it as well.
+Explorer's "Show desktop icons" setting is not changed. The module stops drawing and restores normal icon visibility when the controller exits. It also watches the controller's lifetime so it can detach after an unexpected exit. Content-named module copies allow updates without replacing a DLL still loaded in Explorer.
 
 Item icons, thumbnails, context menus, renaming and drop targets all come from the Windows shell, so file operations behave exactly like in Explorer, including the Recycle Bin, undo in Explorer and conflict dialogs.
 
@@ -35,11 +38,12 @@ Item icons, thumbnails, context menus, renaming and drop targets all come from t
 
 ## Building
 
-The projects target the installed .NET SDK (see `global.json`) and use WPF.
+The projects target the .NET SDK specified in `global.json` and use WPF. Building the native module also requires Visual Studio Build Tools with the MSVC x64 tools and Windows SDK. The app build invokes `scripts/build-shell.ps1` when native sources change.
 
 ```powershell
-dotnet build Nax-Folders.slnx -c Release
-dotnet run --project tests\NaxFolders.Core.Tests
+dotnet build Nax-Folders.slnx -c Release -p:Platform=x64
+dotnet run --project tests\NaxFolders.Core.Tests -c Release
+pwsh -NoProfile -File scripts\test-shell.ps1
 pwsh -NoProfile -File scripts\build-installer.ps1
 ```
 
@@ -48,10 +52,11 @@ The installer needs Inno Setup 7 at `%LOCALAPPDATA%\Programs\Inno Setup 7\ISCC.e
 Command line options of `Nax-Folders.exe`:
 
 - `--exit` asks the running copy to end and waits for it.
-- `--restore-icons` shows Explorer's desktop icons again.
 
 ## Projects
 
-- `src/NaxFolders.Core` holds the layout model, storage, sorting rules, monitor setups, snapping and undo. It has no user interface and is fully covered by the tests.
-- `src/NaxFolders` is the WPF app: the desktop surfaces, fences, shell interop, menus and the tray icon.
+- `src/NaxFolders.Core` holds the layout model, storage, sorting rules, monitor setups, snapping and undo. It has no user interface.
+- `src/NaxFolders` is the WPF controller, shell bridge, dialogs, menus and tray icon.
+- `src/NaxFolders.Shell` is the native Explorer renderer and drag handler.
 - `tests/NaxFolders.Core.Tests` is a console test runner for the core library.
+- `tests/NaxFolders.Shell.Tests` exercises native rendering, cached pixels, clipping, drag pacing, ownership, snapping and OLED restoration in private test windows.

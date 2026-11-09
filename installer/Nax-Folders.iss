@@ -64,6 +64,8 @@ english.LaunchNow=Start Nax-Folders now
 german.LaunchNow=Nax-Folders jetzt starten
 english.DeleteUserData=Also delete your saved fences, layouts and the log?%n%nChoose No to keep them for a later installation.
 german.DeleteUserData=Auch die gespeicherten Bereiche, Anordnungen und das Protokoll löschen?%n%nWählen Sie Nein, um sie für eine spätere Installation zu behalten.
+english.CloseFailed=Nax-Folders could not close. Close it from its tray menu and try again.
+german.CloseFailed=Nax-Folders konnte nicht beendet werden. Beenden Sie es über das Symbol im Infobereich und versuchen Sie es erneut.
 
 [Tasks]
 Name: "autostart"; Description: "{cm:StartWithWindows}"
@@ -81,30 +83,35 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchNow}"; Flags: nowait postinstall skipifsilent
 
 [Code]
-// Asks a running copy to end, so it shows Explorer's icons again itself, and ends it by force only when it does not.
-// Afterwards Explorer's icons are shown in any case, also when the app could not run at all.
-procedure StopApp(ExePath: String);
+// The native Explorer module detaches when the controller ends. Refuse replacement if graceful exit fails.
+function StopApp(ExePath: String): Boolean;
 var
   ResultCode: Integer;
 begin
-  if FileExists(ExePath) then
-    Exec(ExePath, '--exit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  if FileExists(ExePath) then
-    Exec(ExePath, '--restore-icons', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := True;
+  if not FileExists(ExePath) then exit;
+  ResultCode := 1;
+  Result := Exec(ExePath, '--exit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := Result and (ResultCode = 0);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  StopApp(ExpandConstant('{app}\{#AppExeName}'));
   Result := '';
+  if not StopApp(ExpandConstant('{app}\{#AppExeName}')) then
+    Result := CustomMessage('CloseFailed');
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := StopApp(ExpandConstant('{app}\{#AppExeName}'));
+  if not Result then MsgBox(CustomMessage('CloseFailed'), mbError, MB_OK);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
   begin
-    StopApp(ExpandConstant('{app}\{#AppExeName}'));
     // The autostart value may also have been set in the app's settings, which the [Registry] entry does not cover.
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#RunValueName}');
     if not UninstallSilent then

@@ -27,6 +27,38 @@ public static class LayoutEditor
     public static Fence? FindFence(DesktopLayout layout, Guid fenceId) => layout.Fences.FirstOrDefault(fence => fence.Id == fenceId);
 
     /// <summary>
+    /// Applies one desktop drop as a batch. Destination indexes are final visible slots, not insertion anchors in a list
+    /// that is being mutated. Removing the whole selection first also makes forward reordering inside one fence work.
+    /// </summary>
+    public static void ApplyMembershipChanges(DesktopLayout layout, IReadOnlyList<MembershipChange> changes, ISet<string>? present = null)
+    {
+        var unique = changes.GroupBy(change => change.ItemId, StringComparer.OrdinalIgnoreCase).Select(group => group.Last()).ToList();
+        var groups = unique.Where(change => change.FenceId is not null && change.TabId is not null)
+            .GroupBy(change => (Fence: change.FenceId!.Value, Tab: change.TabId!.Value))
+            .Select(group => (Tab: FindFence(layout, group.Key.Fence)?.Tabs.FirstOrDefault(tab => tab.Id == group.Key.Tab), Changes: group.OrderBy(change => change.Index).ToList()))
+            .ToList();
+        // Resolve every target before changing the layout, so an invalid target cannot partially remove a selection.
+        if (groups.Any(group => group.Tab is null || group.Tab.Kind != TabKind.Items)) throw new ArgumentException("The target items tab does not exist.", nameof(changes));
+        RemoveFromFences(layout, unique.Select(change => change.ItemId));
+        foreach (var group in groups)
+        {
+            FenceTab tab = group.Tab!;
+            var absent = present is null ? [] : tab.Items.Where(id => !present.Contains(id)).ToList();
+            if (present is not null) tab.Items.RemoveAll(id => !present.Contains(id));
+            int next = 0;
+            foreach (MembershipChange change in group.Changes)
+            {
+                int at = Math.Clamp(Math.Max(next, change.Index), 0, tab.Items.Count);
+                tab.Items.Insert(at, change.ItemId);
+                next = at + 1;
+                foreach (Arrangement arrangement in layout.Arrangements.Values) arrangement.Icons.Remove(change.ItemId);
+            }
+            tab.Items.AddRange(absent);
+            tab.Order = ItemOrder.Manual;
+        }
+    }
+
+    /// <summary>
     /// Moves items into a tab before the item that is at <paramref name="insertIndex"/> now (counted before the move), or
     /// to the end. Items keep their order among themselves and leave every other tab and every loose placement.
     /// </summary>
@@ -58,11 +90,22 @@ public static class LayoutEditor
     /// <summary>Takes items out of their fences and places them as loose icons in the given arrangement.</summary>
     public static void MakeLoose(DesktopLayout layout, Arrangement arrangement, IReadOnlyDictionary<string, IconPlacement> placements)
     {
+        var leaving = placements.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (Fence fence in layout.Fences)
         {
-            foreach (FenceTab tab in fence.Tabs) tab.Items.RemoveAll(placements.ContainsKey);
+            foreach (FenceTab tab in fence.Tabs) tab.Items.RemoveAll(leaving.Contains);
         }
         foreach (var (id, placement) in placements) arrangement.Icons[id] = placement;
+    }
+
+    /// <summary>Takes items out of every fence; they stay where they are on the desktop.</summary>
+    public static void RemoveFromFences(DesktopLayout layout, IEnumerable<string> itemIds)
+    {
+        var leaving = new HashSet<string>(itemIds, StringComparer.OrdinalIgnoreCase);
+        foreach (Fence fence in layout.Fences)
+        {
+            foreach (FenceTab tab in fence.Tabs) tab.Items.RemoveAll(leaving.Contains);
+        }
     }
 
     /// <summary>Keeps an item's fence, position and history when its file is renamed.</summary>
@@ -82,6 +125,34 @@ public static class LayoutEditor
             if (arrangement.Icons.Remove(oldId, out IconPlacement? placement)) arrangement.Icons[newId] = placement;
         }
         if (layout.KnownItems.Remove(oldId, out DateTime seen)) layout.KnownItems[newId] = seen;
+    }
+
+    /// <summary>
+    /// Stretches every loose icon position to a new grid cell size, measured from the icon area's corner of its
+    /// monitor, so a change of the icon size keeps the arrangement instead of making icons overlap. Icons that no longer
+    /// fit on their monitor lose their position, so the caller can give them a free cell. Returns those icons.
+    /// </summary>
+    public static IReadOnlyList<string> RescaleIconGrid(DesktopLayout layout, double oldCellWidth, double oldCellHeight, double newCellWidth, double newCellHeight, double margin)
+    {
+        var dropped = new List<string>();
+        if (oldCellWidth <= 0 || oldCellHeight <= 0) return dropped;
+        foreach (Arrangement arrangement in layout.Arrangements.Values)
+        {
+            foreach (var (id, placement) in arrangement.Icons.ToList())
+            {
+                MonitorInfo? monitor = arrangement.Monitors.FirstOrDefault(m => m.Key == placement.Monitor);
+                RectD work = monitor?.WorkAreaDip ?? new RectD(0, 0, double.MaxValue, double.MaxValue);
+                double originX = work.X + margin, originY = work.Y + margin;
+                placement.X = originX + (placement.X - originX) * newCellWidth / oldCellWidth;
+                placement.Y = originY + (placement.Y - originY) * newCellHeight / oldCellHeight;
+                if (placement.X + newCellWidth > work.Right || placement.Y + newCellHeight > work.Bottom)
+                {
+                    arrangement.Icons.Remove(id);
+                    dropped.Add(id);
+                }
+            }
+        }
+        return dropped;
     }
 
     public static Fence AddFence(DesktopLayout layout, string title, Arrangement arrangement, FencePlacement placement)
@@ -189,13 +260,13 @@ public static class LayoutEditor
             if (!layout.KnownItems.ContainsKey(item.Id)) fresh.Add(item);
             layout.KnownItems[item.Id] = now;
         }
-        if (layout.Settings.ApplyRulesToNewItems)
+        if (layout.Settings.ApplyRulesToNewItems || layout.Settings.AutoCategorizeAppsAndGames)
         {
             foreach (DesktopItem item in fresh)
             {
                 if (FindItem(layout, item.Id) is not null) continue;
                 if (layout.Arrangements.Values.Any(arrangement => arrangement.Icons.ContainsKey(item.Id))) continue;
-                if (SortRules.FindTarget(layout, item, now) is { } target) target.Tab.Items.Add(item.Id);
+                if (SortRules.FindTarget(layout, item, now, categoriesOnly: !layout.Settings.ApplyRulesToNewItems) is { } target) target.Tab.Items.Add(item.Id);
             }
         }
         return fresh;

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 using NaxFolders.Core.Model;
 using NaxFolders.Core.Storage;
 using NaxFolders.Services;
@@ -72,6 +73,7 @@ internal sealed class RulesWindow : Window
     private readonly TextBox _extensions = new();
     private readonly TextBox _pattern = new();
     private readonly ComboBox _kind = new();
+    private readonly ComboBox _category = new();
     private readonly TextBox _days = new();
     private readonly ComboBox _target = new();
     private readonly StackPanel _editor = new();
@@ -90,6 +92,7 @@ internal sealed class RulesWindow : Window
             .ToList();
 
         foreach (ItemKindFilter kind in Enum.GetValues<ItemKindFilter>()) _kind.Items.Add(Loc.KindName(kind));
+        foreach (ItemCategory category in Enum.GetValues<ItemCategory>()) _category.Items.Add(Loc.CategoryName(category));
         _target.Items.Add(Loc.RuleNoTarget);
         foreach (var target in _targets) _target.Items.Add(target.Label);
 
@@ -109,6 +112,7 @@ internal sealed class RulesWindow : Window
         AddField(Loc.RuleExtensions, _extensions);
         AddField(Loc.RulePattern, _pattern);
         AddField(Loc.RuleKind, _kind);
+        AddField(Loc.RuleCategory, _category);
         AddField(Loc.RuleOlderThan, _days);
         AddField(Loc.RuleTarget, _target);
 
@@ -119,6 +123,8 @@ internal sealed class RulesWindow : Window
 
         var ok = new Button { Content = Loc.Ok, IsDefault = true };
         var cancel = new Button { Content = Loc.Cancel, IsCancel = true };
+        // IsCancel closes only modal dialogs; this window is not modal.
+        cancel.Click += (_, _) => Close();
         var sort = new Button { Content = Loc.SortLoose };
         ok.Click += (_, _) =>
         {
@@ -142,6 +148,7 @@ internal sealed class RulesWindow : Window
         _enabled.Click += (_, _) => StoreEditor();
         foreach (TextBox box in new[] { _name, _extensions, _pattern, _days }) box.TextChanged += (_, _) => StoreEditor();
         _kind.SelectionChanged += (_, _) => StoreEditor();
+        _category.SelectionChanged += (_, _) => StoreEditor();
         _target.SelectionChanged += (_, _) => StoreEditor();
         RefreshList(_rules.Count > 0 ? 0 : -1);
     }
@@ -188,6 +195,7 @@ internal sealed class RulesWindow : Window
         _extensions.Text = rule?.Extensions ?? "";
         _pattern.Text = rule?.NamePattern ?? "";
         _kind.SelectedIndex = (int)(rule?.Kind ?? ItemKindFilter.Any);
+        _category.SelectedIndex = (int)(rule?.Category ?? ItemCategory.None);
         _days.Text = rule is null ? "" : rule.OlderThanDays.ToString();
         int target = rule is null ? 0 : _targets.FindIndex(t => t.Fence.Id == rule.TargetFence && (t.Tab.Id == rule.TargetTab || rule.TargetTab == Guid.Empty)) + 1;
         _target.SelectedIndex = target;
@@ -202,6 +210,7 @@ internal sealed class RulesWindow : Window
         rule.Extensions = _extensions.Text.Trim();
         rule.NamePattern = _pattern.Text.Trim();
         rule.Kind = (ItemKindFilter)Math.Max(0, _kind.SelectedIndex);
+        rule.Category = (ItemCategory)Math.Max(0, _category.SelectedIndex);
         rule.OlderThanDays = int.TryParse(_days.Text.Trim(), out int days) && days > 0 ? days : 0;
         if (_target.SelectedIndex > 0)
         {
@@ -248,9 +257,11 @@ internal sealed class RulesWindow : Window
 /// <summary>General settings; OK hands a changed copy back.</summary>
 internal sealed class SettingsWindow : Window
 {
-    public SettingsWindow(LayoutSettings current, Action<LayoutSettings> apply)
+    public SettingsWindow(LayoutSettings current, Action<LayoutSettings> apply, Action separateAppsAndGames)
     {
         Title = Loc.SettingsTitle;
+        Background = new SolidColorBrush(Color.FromRgb(12, 14, 18));
+        Foreground = new SolidColorBrush(Color.FromRgb(184, 190, 200));
         Width = 440;
         SizeToContent = SizeToContent.Height;
         ResizeMode = ResizeMode.NoResize;
@@ -260,16 +271,20 @@ internal sealed class SettingsWindow : Window
         var doubleClick = new CheckBox { Content = Loc.DoubleClickHides, IsChecked = current.QuickHideOnDoubleClick, Margin = new Thickness(0, 0, 0, 8) };
         var grid = new CheckBox { Content = Loc.SnapToGrid, IsChecked = current.SnapToGrid, Margin = new Thickness(0, 0, 0, 8) };
         var rules = new CheckBox { Content = Loc.ApplyRulesToNew, IsChecked = current.ApplyRulesToNewItems, Margin = new Thickness(0, 0, 0, 8) };
-        var size = new ComboBox { Padding = new Thickness(3) };
-        int[] sizes = [32, 40, 48, 64, 96];
-        foreach (int value in sizes) size.Items.Add($"{value} px");
-        size.SelectedIndex = Math.Max(0, Array.IndexOf(sizes, current.IconSize) is var found && found >= 0 ? found : 2);
+        var categories = new CheckBox { Content = Loc.AutoCategories, IsChecked = current.AutoCategorizeAppsAndGames, Margin = new Thickness(0, 0, 0, 8) };
+        var oled = new CheckBox { Content = Loc.OledMode, IsChecked = current.OledMode, Margin = new Thickness(0, 10, 0, 8) };
+        categories.Content = new TextBlock { Text = Loc.AutoCategories, TextWrapping = TextWrapping.Wrap, MaxWidth = 375 };
+        oled.Content = new TextBlock { Text = Loc.OledMode, TextWrapping = TextWrapping.Wrap, MaxWidth = 375 };
+        var separate = new Button { Content = Loc.SeparateAppsAndGames, HorizontalAlignment = HorizontalAlignment.Left, Padding = new Thickness(8, 4, 8, 4), Margin = new Thickness(0, 6, 0, 0) };
+        separate.Click += (_, _) => { separateAppsAndGames(); categories.IsChecked = true; };
 
         var data = new Button { Content = Loc.OpenDataFolder, HorizontalAlignment = HorizontalAlignment.Left, Padding = new Thickness(8, 2, 8, 2), Margin = new Thickness(0, 14, 0, 0) };
         data.Click += (_, _) => Process.Start(new ProcessStartInfo("explorer.exe", $"\"{Log.DataFolder}\"") { UseShellExecute = true });
 
         var ok = new Button { Content = Loc.Ok, IsDefault = true };
         var cancel = new Button { Content = Loc.Cancel, IsCancel = true };
+        // IsCancel closes only modal dialogs; this window is not modal.
+        cancel.Click += (_, _) => Close();
         ok.Click += (_, _) =>
         {
             try
@@ -282,21 +297,27 @@ internal sealed class SettingsWindow : Window
             }
             apply(new LayoutSettings
             {
-                IconSize = sizes[Math.Max(0, size.SelectedIndex)],
+                IconSize = current.IconSize,
                 QuickHideOnDoubleClick = doubleClick.IsChecked == true,
                 SnapToGrid = grid.IsChecked == true,
                 ApplyRulesToNewItems = rules.IsChecked == true,
+                AutoCategorizeAppsAndGames = categories.IsChecked == true,
+                OledMode = oled.IsChecked == true,
             });
             Close();
         };
 
         var root = new StackPanel { Margin = new Thickness(16) };
+        foreach (CheckBox option in new[] { autostart, doubleClick, grid, rules, categories, oled }) option.Foreground = Foreground;
+        foreach (Button button in new[] { data, separate, ok, cancel }) { button.Background = new SolidColorBrush(Color.FromRgb(24, 27, 32)); button.Foreground = Foreground; button.BorderBrush = new SolidColorBrush(Color.FromRgb(48, 51, 56)); }
         root.Children.Add(autostart);
         root.Children.Add(doubleClick);
         root.Children.Add(grid);
         root.Children.Add(rules);
-        root.Children.Add(DialogParts.Label(Loc.DesktopIconSize));
-        root.Children.Add(size);
+        root.Children.Add(categories);
+        root.Children.Add(separate);
+        root.Children.Add(oled);
+        root.Children.Add(new TextBlock { Text = Loc.OledExplanation, TextWrapping = TextWrapping.Wrap, Opacity = 0.7 });
         root.Children.Add(data);
         root.Children.Add(new TextBlock { Text = $"{Loc.AppName} {typeof(SettingsWindow).Assembly.GetName().Version?.ToString(3)}", Opacity = 0.6, Margin = new Thickness(0, 14, 0, 0) });
         root.Children.Add(DialogParts.Buttons(ok, cancel));

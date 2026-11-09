@@ -9,6 +9,11 @@ LayoutTests.AddTo(tests);
 StorageTests.AddTo(tests);
 RuleTests.AddTo(tests);
 ArrangementTests.AddTo(tests);
+FenceGridTests.AddTo(tests);
+RegressionTests.AddTo(tests);
+DropRegressionTests.AddTo(tests);
+CategoryAndOledTests.AddTo(tests);
+SnapshotTests.AddTo(tests);
 
 int failures = 0;
 foreach (var (file, name, scenario, body) in tests)

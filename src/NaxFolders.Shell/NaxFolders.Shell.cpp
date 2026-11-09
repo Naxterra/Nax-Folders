@@ -1,0 +1,1571 @@
+// Nax-Folders' Explorer module. Nax-Folders loads it into the Explorer thread that owns the desktop icon list. It draws
+// the fences behind Explorer's own icons, hides the icons of rolled-up fences, takes mouse input on fence title bars and
+// edges, and reports what happened to Nax-Folders. All decisions about which icon belongs where stay in Nax-Folders.
+//
+// Rendering buffers are bounded and reused; allocation failures stay inside the module. Controller notifications use
+// short timeouts, and the module detaches itself (restoring every icon) as soon as Nax-Folders ends.
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <commctrl.h>
+#include <shlobj.h>
+#include <exdisp.h>
+#include <shlguid.h>
+#include <cmath>
+#include <vector>
+#include "Protocol.h"
+#include "IconSurface.h"
+#include "PreviewPacer.h"
+#include "EdgeSnapping.h"
+
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "msimg32.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "uuid.lib")
+
+using namespace nax;
+
+namespace
+{
+    constexpr UINT_PTR SubclassId = 0x4E4146;
+    constexpr UINT_PTR PositionsTimer = 0x4E4147;
+    constexpr UINT_PTR HoverTimer = 0x4E4148;
+    constexpr UINT_PTR PreviewTimer = 0x4E4149;
+    constexpr UINT_PTR PaintBatchTimer = 0x4E414A;
+    constexpr UINT_PTR FrameTimer = 0x4E414B;
+    constexpr UINT_PTR FlushFrameTimer = 0x4E414C;
+    constexpr int EdgeSize = 6;
+    constexpr int CornerSize = 14;
+    constexpr int MinWidth = 120;
+    constexpr int MinHeight = 60;
+
+    enum class DragMode { None, Move, Resize };
+    enum Edge { EdgeLeft = 1, EdgeTop = 2, EdgeRight = 4, EdgeBottom = 8 };
+
+    HWND g_list;
+    HWND g_defView;
+    bool g_attached;
+    bool g_attaching;
+    DWORD g_detachedForController;
+    UINT g_stateMessage;
+    UINT g_detachMessage;
+    UINT g_dragMessage;
+    int g_dragSequence;
+    // Tags the drag messages of one attachment, so Nax-Folders can tell them from late messages of an earlier one.
+    unsigned int g_instanceId;
+    SharedState g_state;
+    IconSurface g_icons;
+    bool g_buffering;
+    bool g_renderBusy;
+    int g_beginFrames, g_endFrames, g_bufferedFrames, g_lastDrawResult;
+    int g_identityFailure;
+    IFolderView* g_folderView;
+    bool g_clearOnly;
+    bool g_layered;
+    HANDLE g_controllerProcess;
+    HANDLE g_controllerWait;
+    HFONT g_font;
+    int g_fontHeight;
+
+    DragMode g_drag = DragMode::None;
+    int g_dragFence = -1;
+    int g_dragEdges;
+    POINT g_dragStart;
+    RECT g_dragOriginal;
+    RECT g_dragRect;
+    HWND g_ghost;
+    SIZE g_ghostSize;
+    HINSTANCE g_instance;
+    POINT g_bandStart;
+    bool g_bandPossible;
+    int g_hoverFence = -1;
+    bool g_iconDragging;
+    bool g_previewActive;
+    bool g_itemLayoutReusable;
+    bool g_stateDeferred;
+    PreviewPacer g_previewPacer;
+    bool g_previewTimerPending;
+    bool g_lastPreviewValid;
+    RECT g_lastPreviewRect;
+    std::unique_ptr<ArgbSurface> g_dragIcons;
+    bool g_needsWakePaint;
+    struct Metric { int Count = 0; int MaxUs = 0; int TotalUs = 0; };
+    struct DragProfile { Metric Begin, Update, Preview, Paint, Commit, Replay; int DirectReplays = 0; int Identities = 0; int MaxPreviewGapUs = 0; LONGLONG LastPreview = 0; int EnumerateUs = 0; int PositionUs = 0; int MovedItems = 0; int NotifyUs = 0; int Batches = 0; int SuppressedPaints = 0; } g_profile;
+    int g_previewError;
+    bool g_committing;
+    LONGLONG g_paintStarted;
+    int g_paintBatchDepth;
+    bool g_paintDeferred;
+    bool g_batchOwnerVisible;
+    void* g_paintStack[32];
+    USHORT g_paintStackCount;
+    UINT g_currentListMessage;
+    UINT g_stackListMessage;
+    LONGLONG g_lastFrame;
+    bool g_framePending;
+    bool g_forceFrame;
+    unsigned long long g_paintSerial;
+    unsigned long long g_currentPaintSerial;
+    unsigned long long g_composedPaintSerial;
+    bool g_framePosted;
+    UINT FlushFrameMessage() { static UINT message = RegisterWindowMessageW(L"Naxterra.NaxFolders.Shell.FlushFrame"); return message; }
+    void QueueFrame()
+    {
+        if (g_framePosted) return;
+        g_framePosted = true;
+        if (!PostMessageW(g_list, FlushFrameMessage(), 0, 0)) g_framePosted = false;
+        else SetTimer(g_list, FlushFrameTimer, 300, nullptr);
+    }
+    bool StartPaintBatch();
+    void FinishPaintBatch();
+    void EndPaintBatch();
+    LONGLONG Ticks() { LARGE_INTEGER value; QueryPerformanceCounter(&value); return value.QuadPart; }
+    LONGLONG Frequency() { static LONGLONG value = [] { LARGE_INTEGER frequency; QueryPerformanceFrequency(&frequency); return frequency.QuadPart; }(); return value; }
+    int Microseconds(LONGLONG duration)
+    {
+        return static_cast<int>(min(2000000000LL, duration * 1000000 / Frequency()));
+    }
+    void Record(Metric& metric, LONGLONG start)
+    {
+        int elapsed = Microseconds(Ticks() - start);
+        metric.Count++; metric.MaxUs = max(metric.MaxUs, elapsed); metric.TotalUs += elapsed;
+    }
+    struct Measure { Metric& Value; LONGLONG Start = Ticks(); ~Measure() { Record(Value, Start); } };
+
+    RECT FullRect(const SharedFence& fence) { return { fence.Left, fence.Top, fence.Right, fence.Bottom }; }
+
+    RECT HeaderRect(const SharedFence& fence)
+    {
+        return { fence.Left, fence.Top, fence.Right, min(fence.Bottom, fence.Top + g_state.HeaderHeight) };
+    }
+
+    RECT BodyRect(const SharedFence& fence)
+    {
+        return { fence.Left, min(fence.Bottom, fence.Top + g_state.HeaderHeight), fence.Right, fence.Bottom };
+    }
+
+    bool IsShown(const SharedFence& fence) { return !g_state.HiddenAll || fence.KeepVisible; }
+    bool IsRolled(const SharedFence& fence)
+    {
+        return fence.RolledUp && (g_hoverFence < 0 || g_hoverFence >= g_state.Count || &fence != &g_state.Fences[g_hoverFence]);
+    }
+
+    HWND Controller()
+    {
+        HWND target = reinterpret_cast<HWND>(static_cast<LONG_PTR>(g_state.ControllerWindow));
+        return target && IsWindow(target) ? target : nullptr;
+    }
+
+    // Returns false when Nax-Folders did not take the event in time.
+    bool SendEvent(EventKind kind, int fence, const RECT& rect, POINT screen, const std::vector<POINT>& points = {}, UINT timeout = 250)
+    {
+        HWND target = Controller();
+        if (!target) return false;
+        // The user just clicked the desktop, so Explorer holds the foreground. Nax-Folders may take it over for the menu or
+        // dialog it shows next; without that, its menu would not close when clicking elsewhere.
+        if (kind == EventKind::HeaderMenu || kind == EventKind::HeaderDoubleClick || kind == EventKind::RectangleDrawn || kind == EventKind::DesktopDoubleClick)
+        {
+            AllowSetForegroundWindow(g_state.ControllerProcessId);
+        }
+        ShellEvent event = { static_cast<int>(kind), fence, rect.left, rect.top, rect.right, rect.bottom, screen.x, screen.y };
+        std::vector<BYTE> buffer(sizeof(event) + points.size() * sizeof(POINT));
+        memcpy(buffer.data(), &event, sizeof(event));
+        if (!points.empty()) memcpy(buffer.data() + sizeof(event), points.data(), points.size() * sizeof(POINT));
+        COPYDATASTRUCT data = { static_cast<ULONG_PTR>(kind), static_cast<DWORD>(buffer.size()), buffer.data() };
+        DWORD_PTR result = 0;
+        // Nax-Folders copies the event and returns at once; a hung Nax-Folders must not hold up the desktop.
+        return SendMessageTimeoutW(target, WM_COPYDATA, reinterpret_cast<WPARAM>(g_list), reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG, timeout, &result) != 0;
+    }
+
+    void SendEvent(EventKind kind) { SendEvent(kind, -1, RECT{}, POINT{}); }
+
+    void PostDrag(WPARAM what, int sequence)
+    {
+        LPARAM tagged = static_cast<LPARAM>((static_cast<unsigned long long>(g_instanceId) << 32) | static_cast<unsigned int>(sequence));
+        if (HWND target = Controller()) PostMessageW(target, g_dragMessage, what, tagged);
+    }
+
+    // The positions of the selected icons, which are the dragged ones during and right after a drag. Returns false when
+    // there were more than fit in one message.
+    bool SelectedPositions(std::vector<POINT>& positions)
+    {
+        positions.clear();
+        for (int index = -1; (index = static_cast<int>(SendMessageW(g_list, LVM_GETNEXTITEM, index, LVNI_SELECTED))) >= 0;)
+        {
+            if (positions.size() >= MaxDraggedPoints) return false;
+            POINT position = {};
+            if (SendMessageW(g_list, LVM_GETITEMPOSITION, index, reinterpret_cast<LPARAM>(&position))) positions.push_back(position);
+        }
+        return true;
+    }
+
+    bool ReadState()
+    {
+        HANDLE mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, StateMappingName);
+        if (!mapping) return false;
+        bool ok = false;
+        if (auto view = static_cast<const SharedState*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(SharedState))))
+        {
+            if (view->Magic == StateMagic && view->Version == StateVersion)
+            {
+                g_state = *view;
+                g_state.Count = max(0, min(g_state.Count, MaxFences));
+                g_state.OwnerCount = max(0, min(g_state.OwnerCount, MaxOwners));
+                g_state.HeaderHeight = max(16, min(g_state.HeaderHeight, 80));
+                // Shared memory can be written by any program of the session; values that could stall the desktop are refused.
+                if (g_state.CellWidth < 16 || g_state.CellHeight < 16 || g_state.CellWidth > 512 || g_state.CellHeight > 512)
+                {
+                    g_state.AlignToGrid = 0;
+                }
+                else
+                {
+                    g_state.GridOriginX = ((g_state.GridOriginX % g_state.CellWidth) + g_state.CellWidth) % g_state.CellWidth;
+                    g_state.GridOriginY = ((g_state.GridOriginY % g_state.CellHeight) + g_state.CellHeight) % g_state.CellHeight;
+                }
+                g_state.Padding = max(0, min(g_state.Padding, 32));
+                g_state.PresentationOpacity = max(0, min(g_state.PresentationOpacity, 255));
+                g_state.AnchorInset = max(0, min(g_state.AnchorInset, 256));
+                g_state.FontHeight = max(10, min(g_state.FontHeight, 48));
+                for (int i = 0; i < g_state.Count; i++) g_state.Fences[i].Title[TitleLength - 1] = 0;
+                ok = true;
+            }
+            UnmapViewOfFile(view);
+        }
+        CloseHandle(mapping);
+        return ok;
+    }
+
+    // Fills a rectangle with one premultiplied ARGB color, so it shows correctly in Explorer's layered icon view.
+    void FillArgb(HDC dc, const RECT& rect, unsigned int argb)
+    {
+        BYTE alpha = static_cast<BYTE>(argb >> 24);
+        if (alpha == 0 || rect.right <= rect.left || rect.bottom <= rect.top) return;
+        BITMAPINFO info = {};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = 1;
+        info.bmiHeader.biHeight = -1;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        void* bits = nullptr;
+        HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bitmap) return;
+        auto channel = [&](int shift) { return static_cast<DWORD>(((argb >> shift) & 0xFF) * alpha / 255); };
+        *static_cast<DWORD*>(bits) = (DWORD(alpha) << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0);
+        HDC memory = CreateCompatibleDC(dc);
+        HGDIOBJ old = SelectObject(memory, bitmap);
+        BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        AlphaBlend(dc, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, memory, 0, 0, 1, 1, blend);
+        SelectObject(memory, old);
+        DeleteDC(memory);
+        DeleteObject(bitmap);
+    }
+
+    HFONT TitleFont()
+    {
+        if (g_font && g_fontHeight == g_state.FontHeight) return g_font;
+        if (g_font) DeleteObject(g_font);
+        g_fontHeight = g_state.FontHeight;
+        g_font = CreateFontW(-g_fontHeight, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
+        return g_font;
+    }
+
+    // GDI text has no alpha, so it is drawn white on black into a buffer whose coverage becomes the alpha channel.
+    void DrawTitle(HDC dc, const RECT& rect, const wchar_t* text, unsigned int argb)
+    {
+        int width = rect.right - rect.left, height = rect.bottom - rect.top;
+        if (width <= 8 || height <= 0 || !text[0]) return;
+        BITMAPINFO info = {};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        void* bits = nullptr;
+        HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bitmap) return;
+        HDC memory = CreateCompatibleDC(dc);
+        HGDIOBJ old = SelectObject(memory, bitmap);
+        HGDIOBJ oldFont = SelectObject(memory, TitleFont());
+        SetBkMode(memory, TRANSPARENT);
+        SetTextColor(memory, RGB(255, 255, 255));
+        RECT local = { 6, 0, width - 6, height };
+        DrawTextW(memory, text, -1, &local, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        BYTE red = (argb >> 16) & 0xFF, green = (argb >> 8) & 0xFF, blue = argb & 0xFF, opacity = argb >> 24;
+        auto pixel = static_cast<DWORD*>(bits);
+        for (int i = 0; i < width * height; i++)
+        {
+            DWORD coverage = (pixel[i] & 0xFF) * opacity / 255;
+            pixel[i] = coverage ? (coverage << 24) | ((red * coverage / 255) << 16) | ((green * coverage / 255) << 8) | (blue * coverage / 255) : 0;
+        }
+        BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        AlphaBlend(dc, rect.left, rect.top, width, height, memory, 0, 0, width, height, blend);
+        SelectObject(memory, oldFont);
+        SelectObject(memory, old);
+        DeleteDC(memory);
+        DeleteObject(bitmap);
+    }
+
+    // Writes into a private ARGB buffer (for example the drag preview), never Explorer's retained icon surface.
+    void CopyArgb(HDC dc, const RECT& target, unsigned int argb)
+    {
+        RECT clip;
+        if (GetClipBox(dc, &clip) == NULLREGION) return;
+        RECT rect;
+        if (!IntersectRect(&rect, &target, &clip)) return;
+        int width = rect.right - rect.left, height = rect.bottom - rect.top;
+        BITMAPINFO info = {};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        void* bits = nullptr;
+        HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bitmap) return;
+        BYTE alpha = static_cast<BYTE>(argb >> 24);
+        auto channel = [&](int shift) { return static_cast<DWORD>(((argb >> shift) & 0xFF) * alpha / 255); };
+        DWORD value = (DWORD(alpha) << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0);
+        auto pixel = static_cast<DWORD*>(bits);
+        for (int i = 0; i < width * height; i++) pixel[i] = value;
+        HDC memory = CreateCompatibleDC(dc);
+        HGDIOBJ old = SelectObject(memory, bitmap);
+        BitBlt(dc, rect.left, rect.top, width, height, memory, 0, 0, SRCCOPY);
+        SelectObject(memory, old);
+        DeleteDC(memory);
+        DeleteObject(bitmap);
+    }
+
+    void PaintFences(HDC dc)
+    {
+        if (g_state.PresentationOpacity == 0) return;
+        auto faded = [](DWORD color) { return (color & 0xFFFFFF) | (((color >> 24) * g_state.PresentationOpacity / 255) << 24); };
+        for (int i = 0; i < g_state.Count; i++)
+        {
+            const SharedFence& fence = g_state.Fences[i];
+            if (!IsShown(fence)) continue;
+            if (g_previewActive && i == g_dragFence) continue;
+            RECT header = HeaderRect(fence);
+            RECT shown = IsRolled(fence) ? header : FullRect(fence);
+            FillArgb(dc, shown, faded(fence.BodyArgb));
+            FillArgb(dc, header, faded(fence.HeaderArgb));
+            DrawTitle(dc, header, fence.Title, faded(fence.TextArgb));
+        }
+    }
+
+    std::vector<RECT> FrameAreas()
+    {
+        std::vector<RECT> areas;
+        if (g_clearOnly || !g_state.PresentationOpacity) return areas;
+        for (int i = 0; i < g_state.Count; i++)
+        {
+            const SharedFence& fence = g_state.Fences[i];
+            if (IsShown(fence) && !(g_previewActive && i == g_dragFence)) areas.push_back(IsRolled(fence) ? HeaderRect(fence) : FullRect(fence));
+        }
+        return areas;
+    }
+
+    // Requests an icon repaint without ever clearing or painting over the icon plane ourselves.
+    void ForgetArea(const RECT& area)
+    {
+        if (IsRectEmpty(&area)) return;
+        InvalidateRect(g_list, &area, FALSE);
+        // The retained surface already owns unchanged glyphs. Querying owner-data item bounds or forcing item redraws
+        // here makes Explorer synchronously repaint during each query, defeating the retained surface.
+        if (g_layered) return;
+        int count = static_cast<int>(SendMessageW(g_list, LVM_GETITEMCOUNT, 0, 0));
+        int first = count, last = -1;
+        for (int index = 0; index < count; index++)
+        {
+            RECT item = {};
+            item.left = LVIR_BOUNDS;
+            if (!SendMessageW(g_list, LVM_GETITEMRECT, index, reinterpret_cast<LPARAM>(&item))) continue;
+            RECT overlap;
+            if (IntersectRect(&overlap, &item, &area)) { first = min(first, index); last = index; }
+        }
+        // Explorer may paint synchronously for LVM_REDRAWITEMS. One request per icon caused quadratic repaint work.
+        if (last >= first) SendMessageW(g_list, LVM_REDRAWITEMS, first, last);
+    }
+
+    // Repaints every fence area and every icon in it, for example after the fences changed.
+    void ForgetAllFences()
+    {
+        for (int i = 0; i < g_state.Count; i++) ForgetArea(FullRect(g_state.Fences[i]));
+    }
+
+    void RedrawAllItems()
+    {
+        if (g_layered) { InvalidateRect(g_list, nullptr, FALSE); return; }
+        LRESULT count = SendMessageW(g_list, LVM_GETITEMCOUNT, 0, 0);
+        if (count > 0) SendMessageW(g_list, LVM_REDRAWITEMS, 0, count - 1);
+    }
+
+    void SetHoverFence(int next)
+    {
+        if (next == g_hoverFence) return;
+        int previous = g_hoverFence;
+        g_hoverFence = next;
+        if (previous >= 0 && previous < g_state.Count) ForgetArea(FullRect(g_state.Fences[previous]));
+        if (next >= 0) ForgetArea(FullRect(g_state.Fences[next]));
+        if (next >= 0) SetTimer(g_list, HoverTimer, 100, nullptr);
+        else KillTimer(g_list, HoverTimer);
+        SendEvent(EventKind::HoverExpansion, next, RECT{0, static_cast<LONG>(g_instanceId), 0, 0}, POINT{});
+    }
+
+    void UpdateHover(POINT point)
+    {
+        // Keep the source visible for the entire Explorer drag, including its nested message loop.
+        if (g_drag != DragMode::None || g_iconDragging) return;
+        int next = -1;
+        for (int i = g_state.Count - 1; i >= 0; i--)
+        {
+            const SharedFence& fence = g_state.Fences[i];
+            if (!IsShown(fence)) continue;
+            RECT shown = IsRolled(fence) ? HeaderRect(fence) : FullRect(fence);
+            if (!PtInRect(&shown, point)) continue;
+            if (fence.RolledUp && fence.ExpandOnHover) next = i;
+            break;
+        }
+        SetHoverFence(next);
+    }
+
+    // An icon is hidden when all icons are hidden or when it lies in the body of a rolled-up fence.
+    bool IsItemHidden(int index)
+    {
+        if (g_state.PresentationOpacity == 0) return true;
+        if (!g_state.HiddenAll)
+        {
+            bool anyRolled = false;
+            for (int i = 0; i < g_state.Count; i++) anyRolled |= IsRolled(g_state.Fences[i]);
+            if (!anyRolled && !g_previewActive) return false;
+        }
+        RECT item = {};
+        item.left = LVIR_ICON;
+        if (!SendMessageW(g_list, LVM_GETITEMRECT, index, reinterpret_cast<LPARAM>(&item))) return false;
+        POINT center = { (item.left + item.right) / 2, (item.top + item.bottom) / 2 };
+        if (g_previewActive)
+        {
+            RECT source = BodyRect(g_state.Fences[g_dragFence]);
+            if (PtInRect(&source, center)) return true;
+        }
+        for (int i = g_state.Count - 1; i >= 0; i--)
+        {
+            const SharedFence& fence = g_state.Fences[i];
+            RECT body = BodyRect(fence);
+            if (!PtInRect(&body, center)) continue;
+            if (g_state.HiddenAll) return !fence.KeepVisible || IsRolled(fence);
+            return IsRolled(fence);
+        }
+        return g_state.HiddenAll != 0;
+    }
+
+    bool AnyHiding()
+    {
+        if (g_state.HiddenAll || g_previewActive || g_state.PresentationOpacity == 0) return true;
+        for (int i = 0; i < g_state.Count; i++)
+        {
+            if (IsRolled(g_state.Fences[i])) return true;
+        }
+        return false;
+    }
+
+    int HeaderAt(POINT point)
+    {
+        for (int i = g_state.Count - 1; i >= 0; i--)
+        {
+            const SharedFence& fence = g_state.Fences[i];
+            RECT header = HeaderRect(fence);
+            if (IsShown(fence) && PtInRect(&header, point)) return i;
+        }
+        return -1;
+    }
+
+    int FenceAt(POINT point, bool* inRolledBody)
+    {
+        *inRolledBody = false;
+        for (int i = g_state.Count - 1; i >= 0; i--)
+        {
+            const SharedFence& fence = g_state.Fences[i];
+            if (!IsShown(fence)) continue;
+            RECT full = FullRect(fence);
+            if (!PtInRect(&full, point)) continue;
+            RECT header = HeaderRect(fence);
+            if (IsRolled(fence) && !PtInRect(&header, point))
+            {
+                *inRolledBody = true;
+                continue;
+            }
+            return i;
+        }
+        return -1;
+    }
+
+    int EdgesAt(POINT point, int* fenceIndex)
+    {
+        for (int i = g_state.Count - 1; i >= 0; i--)
+        {
+            const SharedFence& fence = g_state.Fences[i];
+            if (!IsShown(fence) || IsRolled(fence)) continue;
+            RECT outer = { fence.Left - 2, fence.Top - 2, fence.Right + 2, fence.Bottom + 2 };
+            if (!PtInRect(&outer, point)) continue;
+            int edges = 0;
+            if (point.x < fence.Left + EdgeSize) edges |= EdgeLeft;
+            if (point.x >= fence.Right - EdgeSize) edges |= EdgeRight;
+            if (point.y >= fence.Bottom - EdgeSize) edges |= EdgeBottom;
+            if (point.y < fence.Top + 3) edges |= EdgeTop;
+            if (point.x >= fence.Right - CornerSize && point.y >= fence.Bottom - CornerSize) edges = EdgeRight | EdgeBottom;
+            if (edges)
+            {
+                *fenceIndex = i;
+                return edges;
+            }
+        }
+        return 0;
+    }
+
+    bool ItemAt(POINT point)
+    {
+        LVHITTESTINFO hit = {};
+        hit.pt = point;
+        int index = static_cast<int>(SendMessageW(g_list, LVM_HITTEST, 0, reinterpret_cast<LPARAM>(&hit)));
+        return index >= 0 && (hit.flags & LVHT_ONITEM) && !IsItemHidden(index);
+    }
+
+    POINT ToScreen(POINT client)
+    {
+        ClientToScreen(g_list, &client);
+        return client;
+    }
+
+    void Detach();
+    IFolderView* DesktopFolderView();
+
+    std::string ItemIdentity(int index, IFolderView* view)
+    {
+        if (g_drag != DragMode::None || g_committing || g_state.DiagnosticMode) g_profile.Identities++;
+        if (!(GetWindowLongPtrW(g_list, GWL_STYLE) & LVS_OWNERDATA))
+        {
+            UINT id = static_cast<UINT>(SendMessageW(g_list, LVM_MAPINDEXTOID, index, 0));
+            return id == UINT_MAX ? std::string{} : std::string(reinterpret_cast<const char*>(&id), sizeof(id));
+        }
+        // Explorer's owner-data list does not implement LVM_MAPINDEXTOID. Its folder-view PIDLs supply stable identity
+        // instead. Confirm the position before associating cached pixels with a PIDL, as in MoveIconsWithFence.
+        if (!view) { g_identityFailure = 1; return {}; }
+        PITEMID_CHILD item = nullptr;
+        if (FAILED(view->Item(index, &item)) || !item) { g_identityFailure = 2; return {}; }
+        POINT actual = {}, confirmed = {};
+        std::string id;
+        if (SendMessageW(g_list, LVM_GETITEMPOSITION, index, reinterpret_cast<LPARAM>(&actual)) &&
+            SUCCEEDED(view->GetItemPosition(item, &confirmed)) && actual.x == confirmed.x && actual.y == confirmed.y)
+            id.assign(reinterpret_cast<const char*>(item), ILGetSize(item));
+        if (id.empty()) g_identityFailure = 3;
+        CoTaskMemFree(item);
+        return id;
+    }
+
+    bool PrepareIconSurface(HDC dc) noexcept
+    {
+        IFolderView* view = nullptr;
+        bool ready = false;
+        g_renderBusy = true;
+        try
+        {
+            if (g_layered && (GetWindowLongPtrW(g_list, GWL_STYLE) & LVS_OWNERDATA)) view = DesktopFolderView();
+            ready = g_layered && g_icons.Begin(g_list, dc, [](int index) { return !g_clearOnly && IsItemHidden(index); },
+                [view](int index) { return ItemIdentity(index, view); }, g_itemLayoutReusable && !g_iconDragging, true);
+            // Item/position/layout messages invalidate this cache. Re-querying owner-data geometry during every paint
+            // can invalidate Explorer's list again and keep it repainting after the fence has already stopped moving.
+            g_itemLayoutReusable = ready;
+        }
+        catch (...) { g_icons.Reset(); }
+        if (view) view->Release();
+        g_renderBusy = false;
+        return ready;
+    }
+
+    VOID CALLBACK ControllerEnded(PVOID, BOOLEAN)
+    {
+        // Runs on a thread pool thread; the list window's own thread does the detaching.
+        if (g_list) PostMessageW(g_list, g_detachMessage, 0, 0);
+    }
+
+    LRESULT CALLBACK DefViewProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR)
+    {
+        if (message == WM_PAINT && (g_paintBatchDepth || g_framePosted))
+        {
+            ValidateRect(hwnd, nullptr); g_paintDeferred = true; g_profile.SuppressedPaints++; return 0;
+        }
+        if (message == WM_NOTIFY)
+        {
+            auto header = reinterpret_cast<NMHDR*>(lParam);
+            if (header->hwndFrom == g_list && header->code == NM_CUSTOMDRAW)
+            {
+                if (g_renderBusy) return DefSubclassProc(hwnd, message, wParam, lParam);
+                auto draw = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
+                if (draw->nmcd.dwDrawStage == CDDS_PREPAINT)
+                {
+                    bool samePaint = g_currentPaintSerial && g_currentPaintSerial == g_composedPaintSerial;
+                    if (g_layered && g_currentListMessage == WM_PAINT && !g_needsWakePaint &&
+                        (samePaint || (!g_forceFrame && g_lastFrame && Ticks() - g_lastFrame < Frequency() / 60)))
+                    {
+                        LONGLONG replay = Ticks();
+                        bool presented = g_icons.Present(draw->nmcd.hdc);
+                        Record(g_profile.Replay, replay);
+                        if (presented)
+                        {
+                        if (g_icons.LastPresentCached) g_profile.DirectReplays++;
+                        // A single list WM_PAINT can perform an entire custom-draw pass for every queued item update.
+                        // Replay the composed bitmap for those nested passes, then request one final real composition.
+                        g_buffering = false;
+                        if (!g_framePending) { g_framePending = true; SetTimer(g_list, FrameTimer, 17, nullptr); }
+                        return CDRF_SKIPDEFAULT;
+                        }
+                    }
+                    if (g_state.DiagnosticMode && g_drag == DragMode::None && !g_committing && g_profile.Paint.Count > 2 && !g_paintStackCount)
+                    { g_paintStackCount = CaptureStackBackTrace(0, 32, g_paintStack, nullptr); g_stackListMessage = g_currentListMessage; }
+                    g_paintStarted = g_drag != DragMode::None || g_committing || g_state.DiagnosticMode ? Ticks() : 0;
+                    g_beginFrames++;
+                    g_buffering = PrepareIconSurface(draw->nmcd.hdc);
+                    if (g_buffering) g_bufferedFrames++;
+                    if (!g_layered && !g_clearOnly) PaintFences(draw->nmcd.hdc);
+                    LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+                    g_lastDrawResult = static_cast<int>(result);
+                    if (g_buffering) return result | CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+                    return AnyHiding() && !g_clearOnly ? (result | CDRF_NOTIFYITEMDRAW) : result;
+                }
+                if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && g_buffering)
+                    g_icons.BeforeItem(static_cast<int>(draw->nmcd.dwItemSpec), draw->nmcd.hdc);
+                if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && !g_clearOnly && AnyHiding() && IsItemHidden(static_cast<int>(draw->nmcd.dwItemSpec)))
+                {
+                    return CDRF_SKIPDEFAULT;
+                }
+                if (draw->nmcd.dwDrawStage == CDDS_POSTPAINT && g_buffering)
+                {
+                    g_endFrames++;
+                    LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+                    g_renderBusy = true;
+                    try { g_icons.End(draw->nmcd.hdc, [](HDC dc) { if (!g_clearOnly) PaintFences(dc); }, static_cast<BYTE>(g_clearOnly ? 255 : g_state.PresentationOpacity), FrameAreas()); }
+                    catch (...) { g_icons.Reset(); }
+                    g_renderBusy = false;
+                    g_buffering = false;
+                    if (g_paintStarted) { Record(g_profile.Paint, g_paintStarted); g_paintStarted = 0; }
+                    g_needsWakePaint = false;
+                    g_lastFrame = Ticks(); g_forceFrame = false;
+                    g_composedPaintSerial = g_currentPaintSerial;
+                    if (g_framePending) { KillTimer(g_list, FrameTimer); g_framePending = false; }
+                    return result;
+                }
+            }
+            // Explorer runs the whole icon drag inside its handling of this notification and positions the icons through
+            // an internal interface, not through window messages. Nax-Folders learns which icons the user drags (their
+            // positions now) and when the drag is over, so only those icons can join or leave fences.
+            if (header->hwndFrom == g_list && (header->code == LVN_BEGINDRAG || header->code == LVN_BEGINRDRAG))
+            {
+                // Each drag has a number, so a late message about an earlier drag is recognized. The dragged icons are
+                // reported before the drag and, still selected, after the drop with their new positions; Nax-Folders
+                // matches the latter against a fresh reading. If neither list arrives, it falls back to every moved icon.
+                int sequence = ++g_dragSequence;
+                RECT number = { sequence, static_cast<LONG>(g_instanceId), 0, 0 };
+                std::vector<POINT> positions;
+                bool complete = SelectedPositions(positions);
+                if (!SendEvent(EventKind::DragStarted, complete ? 0 : 1, number, POINT{}, positions, 1000)) PostDrag(DragBegan, sequence);
+                g_iconDragging = true;
+                LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+                g_iconDragging = false;
+                g_itemLayoutReusable = false;
+                QueueFrame();
+                complete = SelectedPositions(positions);
+                if (g_attached && !SendEvent(EventKind::IconsDragged, complete ? 0 : 1, number, POINT{}, positions, 1000)) PostDrag(DragEnded, sequence);
+                return result;
+            }
+        }
+        return DefSubclassProc(hwnd, message, wParam, lParam);
+    }
+
+    // While a fence is dragged or resized, only a light preview window follows the mouse. Repainting the fence and every
+    // icon in it on each mouse move made the desktop lag; the fence itself is repainted once, when the mouse is released.
+    void HideGhost()
+    {
+        if (g_ghost) ShowWindow(g_ghost, SW_HIDE);
+    }
+
+    void DestroyGhost()
+    {
+        if (g_ghost) DestroyWindow(g_ghost);
+        g_ghost = nullptr;
+        g_dragIcons.reset();
+    }
+
+    // Draws the fence's background and title into the preview window; needed only when its size changes.
+    void RenderGhost(const RECT& client)
+    {
+        int width = client.right - client.left, height = client.bottom - client.top;
+        if (width <= 0 || height <= 0) return;
+        if (!g_ghost)
+        {
+            WNDCLASSEXW windowClass = { sizeof(windowClass) };
+            windowClass.lpfnWndProc = DefWindowProcW;
+            windowClass.hInstance = g_instance;
+            windowClass.lpszClassName = L"NaxFoldersDragPreview";
+            RegisterClassExW(&windowClass);
+            g_ghost = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, windowClass.lpszClassName, L"", WS_POPUP,
+                0, 0, 0, 0, GetAncestor(g_list, GA_ROOT), nullptr, g_instance, nullptr);
+            if (!g_ghost) return;
+        }
+        BITMAPINFO info = {};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        void* bits = nullptr;
+        HDC screen = GetDC(nullptr);
+        HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bitmap)
+        {
+            ReleaseDC(nullptr, screen);
+            return;
+        }
+        HDC memory = CreateCompatibleDC(screen);
+        HGDIOBJ old = SelectObject(memory, bitmap);
+        const SharedFence& fence = g_state.Fences[g_dragFence];
+        RECT local = { 0, 0, width, height };
+        RECT header = { 0, 0, width, min(height, g_state.HeaderHeight) };
+        CopyArgb(memory, fence.RolledUp ? header : local, fence.BodyArgb);
+        FillArgb(memory, header, fence.HeaderArgb);
+        DrawTitle(memory, header, fence.Title, fence.TextArgb);
+        if (g_dragIcons && !fence.RolledUp)
+        {
+            BLENDFUNCTION iconBlend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+            AlphaBlend(memory, 0, 0, min(width, g_dragIcons->Width), min(height, g_dragIcons->Height), g_dragIcons->Dc, 0, 0,
+                min(width, g_dragIcons->Width), min(height, g_dragIcons->Height), iconBlend);
+        }
+        POINT position = ToScreen(POINT{ client.left, client.top });
+        SIZE size = { width, height };
+        POINT source = {};
+        BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        g_previewError = UpdateLayeredWindow(g_ghost, screen, &position, &size, memory, &source, 0, &blend, ULW_ALPHA) ? 0 : static_cast<int>(GetLastError());
+        SelectObject(memory, old);
+        DeleteDC(memory);
+        DeleteObject(bitmap);
+        ReleaseDC(nullptr, screen);
+        g_ghostSize = size;
+        ShowWindow(g_ghost, SW_SHOWNOACTIVATE);
+    }
+
+    void ShowGhost(const RECT& client)
+    {
+        Measure measured{g_profile.Preview};
+        LONGLONG now = Ticks();
+        if (g_profile.LastPreview) g_profile.MaxPreviewGapUs = max(g_profile.MaxPreviewGapUs, Microseconds(now - g_profile.LastPreview));
+        g_profile.LastPreview = now;
+        SharedFence& fence = g_state.Fences[g_dragFence];
+        RECT shown = client;
+        if (fence.RolledUp) shown.bottom = shown.top + g_state.HeaderHeight;
+        SIZE size = { shown.right - shown.left, shown.bottom - shown.top };
+        if (!g_ghost || size.cx != g_ghostSize.cx || size.cy != g_ghostSize.cy || !IsWindowVisible(g_ghost))
+        {
+            RenderGhost(shown);
+            return;
+        }
+        POINT position = ToScreen(POINT{ shown.left, shown.top });
+        SetWindowPos(g_ghost, nullptr, position.x, position.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    // Kept on Explorer's desktop thread. Resolve it once through ShellWindows, outside paint notifications.
+    IFolderView* DesktopFolderView()
+    {
+        if (!g_folderView) return nullptr;
+        g_folderView->AddRef();
+        return g_folderView;
+    }
+
+    IFolderView* OpenDesktopFolderView()
+    {
+        IShellWindows* windows = nullptr;
+        if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&windows)))) return nullptr;
+        VARIANT location = {}, root = {};
+        location.vt = VT_I4;
+        location.lVal = CSIDL_DESKTOP;
+        long window = 0;
+        IDispatch* dispatch = nullptr;
+        HRESULT found = windows->FindWindowSW(&location, &root, SWC_DESKTOP, &window, SWFO_NEEDDISPATCH, &dispatch);
+        windows->Release();
+        if (FAILED(found) || !dispatch) return nullptr;
+        IServiceProvider* provider = nullptr;
+        dispatch->QueryInterface(IID_PPV_ARGS(&provider));
+        dispatch->Release();
+        if (!provider) return nullptr;
+        IShellBrowser* browser = nullptr;
+        provider->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&browser));
+        provider->Release();
+        if (!browser) return nullptr;
+        IShellView* view = nullptr;
+        browser->QueryActiveShellView(&view);
+        browser->Release();
+        if (!view) return nullptr;
+        IFolderView* folderView = nullptr;
+        view->QueryInterface(IID_PPV_ARGS(&folderView));
+        view->Release();
+        return folderView;
+    }
+
+    // Moves the icons that lie in a fence body along with the fence, inside Explorer and therefore at once. Nax-Folders
+    // then places them exactly on their slots; without this, they would follow only after its round trip through Explorer.
+    unsigned long long IdentityKey(const wchar_t* value);
+    int OwnerOfKey(unsigned long long key)
+    {
+        for (int i = 0; i < g_state.OwnerCount && i < MaxOwners; i++) if (g_state.Owners[i].Key == key) return g_state.Owners[i].Fence;
+        return -1;
+    }
+
+    void MoveIconsWithFence(int fence, const RECT& from, int dx, int dy)
+    {
+        LONGLONG enumeration = Ticks();
+        if (dx == 0 && dy == 0) return;
+        RECT body = from;
+        body.top = min(body.bottom, body.top + g_state.HeaderHeight);
+        IFolderView* view = DesktopFolderView();
+        if (!view) return;
+        std::vector<PITEMID_CHILD> items;
+        std::vector<POINT> targets;
+        int count = static_cast<int>(SendMessageW(g_list, LVM_GETITEMCOUNT, 0, 0));
+        for (int index = 0; index < count; index++)
+        {
+            RECT icon = {};
+            icon.left = LVIR_ICON;
+            if (!SendMessageW(g_list, LVM_GETITEMRECT, index, reinterpret_cast<LPARAM>(&icon))) continue;
+            POINT center = { (icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2 };
+            // Hidden icons belong to a rolled-up fence lying under this one and stay where they are.
+            if (!PtInRect(&body, center) || IsItemHidden(index)) continue;
+            POINT position = {};
+            PITEMID_CHILD item = nullptr;
+            if (!SendMessageW(g_list, LVM_GETITEMPOSITION, index, reinterpret_cast<LPARAM>(&position))) continue;
+            if (FAILED(view->Item(index, &item)) || !item) continue;
+            POINT confirmed = {};
+            if (FAILED(view->GetItemPosition(item, &confirmed)) || confirmed.x != position.x || confirmed.y != position.y)
+            {
+                CoTaskMemFree(item);
+                continue;
+            }
+            if (g_state.OwnerCount)
+            {
+                PWSTR name = nullptr;
+                HRESULT named = SHGetNameFromIDList(item, SIGDN_DESKTOPABSOLUTEPARSING, &name);
+                bool owned = SUCCEEDED(named) && name && OwnerOfKey(IdentityKey(name)) == fence;
+                CoTaskMemFree(name);
+                if (!owned) { CoTaskMemFree(item); continue; }
+            }
+            items.push_back(item);
+            targets.push_back({ position.x + dx, position.y + dy });
+        }
+        g_profile.EnumerateUs = Microseconds(Ticks() - enumeration);
+        g_profile.MovedItems = static_cast<int>(items.size());
+        LONGLONG positioning = Ticks();
+        if (!items.empty())
+        {
+            bool batch = StartPaintBatch();
+            view->SelectAndPositionItems(static_cast<UINT>(items.size()), const_cast<PCUITEMID_CHILD*>(items.data()), targets.data(), SVSI_POSITIONITEM);
+            if (batch) EndPaintBatch();
+        }
+        g_profile.PositionUs = Microseconds(Ticks() - positioning);
+        for (PITEMID_CHILD item : items) CoTaskMemFree(item);
+        view->Release();
+    }
+
+    RECT MonitorWorkArea(const RECT& rect)
+    {
+        POINT probe = { (rect.left + rect.right) / 2, rect.top + 10 };
+        ClientToScreen(g_list, &probe);
+        MONITORINFO monitor = { sizeof(monitor) };
+        RECT area = {};
+        if (GetMonitorInfoW(MonitorFromPoint(probe, MONITOR_DEFAULTTONEAREST), &monitor))
+        {
+            area = monitor.rcWork;
+            MapWindowPoints(nullptr, g_list, reinterpret_cast<POINT*>(&area), 2);
+        }
+        else GetClientRect(g_list, &area);
+        return area;
+    }
+
+    void SnapMove(RECT& rect);
+
+    unsigned long long IdentityKey(const wchar_t* value)
+    {
+        unsigned long long hash = 14695981039346656037ULL;
+        for (; *value; value++)
+        {
+            hash = (hash ^ static_cast<BYTE>(*value)) * 1099511628211ULL;
+            hash = (hash ^ static_cast<BYTE>(*value >> 8)) * 1099511628211ULL;
+        }
+        return hash;
+    }
+
+    bool SendPositionsSnapshot(int request = -1)
+    {
+        if (!g_folderView) return false;
+        int count = 0;
+        if (FAILED(g_folderView->ItemCount(SVGIO_ALLVIEW, &count)) || count < 0 || count > MaxDraggedPoints / 2) return false;
+        POINT spacing = {};
+        if (FAILED(g_folderView->GetSpacing(&spacing))) return false;
+        std::vector<POINT> points;
+        for (int index = 0; index < count; index++)
+        {
+            PITEMID_CHILD item = nullptr;
+            if (FAILED(g_folderView->Item(index, &item)) || !item) return false;
+            PWSTR name = nullptr; POINT position = {};
+            HRESULT named = SHGetNameFromIDList(item, SIGDN_DESKTOPABSOLUTEPARSING, &name);
+            HRESULT located = g_folderView->GetItemPosition(item, &position);
+            CoTaskMemFree(item);
+            if (FAILED(named) || !name || FAILED(located)) { CoTaskMemFree(name); return false; }
+            unsigned long long key = IdentityKey(name); CoTaskMemFree(name);
+            points.push_back({ static_cast<LONG>(key), static_cast<LONG>(key >> 32) });
+            points.push_back(position);
+        }
+        DWORD flags = 0; int iconSize = 32;
+        IFolderView2* view = nullptr;
+        if (SUCCEEDED(g_folderView->QueryInterface(IID_PPV_ARGS(&view))))
+        {
+            FOLDERVIEWMODE mode = FVM_AUTO;
+            view->GetCurrentFolderFlags(&flags); view->GetViewModeAndIconSize(&mode, &iconSize); view->Release();
+        }
+        return SendEvent(EventKind::PositionsSnapshot, request, RECT{ count, spacing.x, spacing.y, (flags & FWF_SNAPTOGRID) ? 1 : 0 },
+            POINT{iconSize, static_cast<LONG>(g_instanceId)}, points);
+    }
+
+    void EndDrag(bool commit)
+    {
+        if (g_drag == DragMode::None) return;
+        Measure measured{g_profile.Commit};
+        g_committing = true;
+        struct FinishCommit { ~FinishCommit() { g_committing = false; } } finish;
+        int fence = g_dragFence;
+        DragMode mode = g_drag;
+        g_drag = DragMode::None;
+        KillTimer(g_list, PreviewTimer);
+        g_previewTimerPending = false;
+        g_previewActive = false;
+        g_itemLayoutReusable = false;
+        g_dragIcons.reset();
+        if (GetCapture() == g_list) ReleaseCapture();
+        if (commit && mode == DragMode::Move) SnapMove(g_dragRect);
+        if (!commit || EqualRect(&g_dragRect, &g_dragOriginal))
+        {
+            HideGhost();
+            g_dragFence = -1;
+            ForgetArea(g_dragOriginal);
+            if (g_stateDeferred) PostMessageW(g_list, g_stateMessage, 0, 0);
+            g_stateDeferred = false;
+            return;
+        }
+        // Show the fence at its new place at once; Nax-Folders then snaps it to the icon grid and moves its icons.
+        SharedFence& current = g_state.Fences[fence];
+        if (mode == DragMode::Move && !current.RolledUp) MoveIconsWithFence(fence, g_dragOriginal, g_dragRect.left - g_dragOriginal.left, g_dragRect.top - g_dragOriginal.top);
+        current.Left = g_dragRect.left;
+        current.Top = g_dragRect.top;
+        current.Right = g_dragRect.right;
+        current.Bottom = g_dragRect.bottom;
+        g_forceFrame = true;
+        QueueFrame();
+        ForgetArea(g_dragOriginal);
+        ForgetArea(g_dragRect);
+        HideGhost();
+        g_dragFence = -1;
+        LONGLONG notification = Ticks();
+        SendPositionsSnapshot();
+        SendEvent(EventKind::FenceRectChanged, fence, g_dragRect, POINT{});
+        g_profile.NotifyUs = Microseconds(Ticks() - notification);
+        g_stateDeferred = false;
+    }
+
+    // The same rounding as Math.Round in Nax-Folders (halves to the even number), so both sides snap to the same line.
+    int AlignNearest(int value, int origin, int cell)
+    {
+        return origin + static_cast<int>(std::nearbyint(static_cast<double>(value - origin) / cell)) * cell;
+    }
+
+    // Snaps a moved fence to Explorer's icon grid as Nax-Folders' FenceGrid.Snap does: the monitor under the middle of the
+    // title bar (as WorkAreaPixels picks it), whole columns and rows, kept in that monitor's work area. Nax-Folders then
+    // finds the fence already snapped and moves neither the fence nor its icons again.
+    void SnapMove(RECT& rect)
+    {
+        if (!g_state.AlignToGrid) return;
+        int cellWidth = g_state.CellWidth, cellHeight = g_state.CellHeight, padding = g_state.Padding;
+        int offsetX = padding + g_state.AnchorInset, offsetY = g_state.HeaderHeight + padding / 2;
+        RECT area = MonitorWorkArea(rect);
+        // Exact monitor alignment takes precedence over the fence grid. Icon slots still use Explorer's grid.
+        if (TouchesWorkEdge(rect, area)) return;
+        int columns = max(1, static_cast<int>(std::nearbyint(static_cast<double>(rect.right - rect.left - 2 * padding) / cellWidth)));
+        int rows = max(1, static_cast<int>(std::nearbyint(static_cast<double>(rect.bottom - rect.top - g_state.HeaderHeight - padding) / cellHeight)));
+        columns = max(1, min(columns, static_cast<int>((area.right - area.left - 2 * padding) / cellWidth)));
+        rows = max(1, min(rows, static_cast<int>((area.bottom - area.top - g_state.HeaderHeight - padding) / cellHeight)));
+        int width = columns * cellWidth + 2 * padding, height = g_state.HeaderHeight + padding + rows * cellHeight;
+        int left = AlignNearest(rect.left + offsetX, g_state.GridOriginX, cellWidth) - offsetX;
+        int top = AlignNearest(rect.top + offsetY, g_state.GridOriginY, cellHeight) - offsetY;
+        while (left < area.left) left += cellWidth;
+        while (top < area.top) top += cellHeight;
+        while (left + width > area.right && left - cellWidth >= area.left) left -= cellWidth;
+        while (top + height > area.bottom && top - cellHeight >= area.top) top -= cellHeight;
+        rect = { left, top, left + width, top + height };
+    }
+
+    void UpdateDrag(POINT point)
+    {
+        Measure measured{g_profile.Update};
+        int dx = point.x - g_dragStart.x, dy = point.y - g_dragStart.y;
+        RECT next = g_dragOriginal;
+        if (g_drag == DragMode::Move)
+        {
+            OffsetRect(&next, dx, dy);
+            UINT dpi = GetDpiForWindow(g_list);
+            next = SnapEdges(next, MonitorWorkArea(next), MulDiv(16, dpi ? dpi : 96, 96));
+        }
+        else
+        {
+            if (g_dragEdges & EdgeLeft) next.left = min(next.left + dx, next.right - MinWidth);
+            if (g_dragEdges & EdgeRight) next.right = max(next.right + dx, next.left + MinWidth);
+            if (g_dragEdges & EdgeTop) next.top = min(next.top + dy, next.bottom - MinHeight);
+            if (g_dragEdges & EdgeBottom) next.bottom = max(next.bottom + dy, next.top + MinHeight);
+        }
+        if (EqualRect(&next, &g_dragRect)) return;
+        g_dragRect = next;
+        if (!g_previewActive || g_previewPacer.Due(Ticks()))
+        {
+            KillTimer(g_list, PreviewTimer);
+            g_previewTimerPending = false;
+            ShowGhost(next);
+            g_previewPacer.Presented(Ticks());
+            g_lastPreviewRect = next;
+            g_lastPreviewValid = true;
+            if (!g_previewActive && g_ghost && IsWindowVisible(g_ghost))
+            {
+                g_previewActive = true;
+                ForgetArea(g_dragOriginal);
+            }
+        }
+        else if (!g_previewTimerPending)
+        {
+            SetTimer(g_list, PreviewTimer, g_previewPacer.DelayMilliseconds(Ticks()), nullptr);
+            g_previewTimerPending = true;
+        }
+    }
+
+    void BeginDrag(DragMode mode, int fence, int edges, POINT point, bool capture = true)
+    {
+        g_profile = {};
+        g_paintStackCount = 0;
+        g_stackListMessage = 0;
+        Measure measured{g_profile.Begin};
+        if (g_needsWakePaint) UpdateWindow(g_list);
+        g_drag = mode;
+        g_dragFence = fence;
+        g_dragEdges = edges;
+        g_dragStart = point;
+        g_dragOriginal = FullRect(g_state.Fences[fence]);
+        g_dragRect = g_dragOriginal;
+        g_previewActive = false;
+        g_itemLayoutReusable = true;
+        g_stateDeferred = false;
+        g_previewTimerPending = false;
+        g_lastPreviewValid = false;
+        POINT screen = ToScreen(point);
+        MONITORINFOEXW monitor = {}; monitor.cbSize = sizeof(monitor);
+        DEVMODEW modeInfo = {}; modeInfo.dmSize = sizeof(modeInfo);
+        int refresh = 60;
+        if (GetMonitorInfoW(MonitorFromPoint(screen, MONITOR_DEFAULTTOPRIMARY), reinterpret_cast<MONITORINFO*>(&monitor)) && EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &modeInfo)) refresh = static_cast<int>(modeInfo.dmDisplayFrequency);
+        g_previewPacer.Reset(Frequency(), refresh);
+        int width = g_dragOriginal.right - g_dragOriginal.left, height = g_dragOriginal.bottom - g_dragOriginal.top;
+        try
+        {
+            if (width > 0 && height > 0 && static_cast<long long>(width) * height <= 16 * 1024 * 1024)
+            {
+                g_dragIcons = std::make_unique<ArgbSurface>(width, height);
+                if (g_dragIcons->Valid())
+                {
+                    g_dragIcons->Clear();
+                    RECT body = BodyRect(g_state.Fences[fence]);
+                    g_icons.BlendIcons(g_dragIcons->Dc, 255, &body, POINT{-g_dragOriginal.left, -g_dragOriginal.top});
+                }
+                else g_dragIcons.reset();
+            }
+        }
+        catch (...) { g_dragIcons.reset(); }
+        if (capture) SetCapture(g_list);
+    }
+
+    LPCWSTR CursorFor(int edges)
+    {
+        if ((edges & (EdgeRight | EdgeBottom)) == (EdgeRight | EdgeBottom)) return IDC_SIZENWSE;
+        if ((edges & (EdgeLeft | EdgeBottom)) == (EdgeLeft | EdgeBottom)) return IDC_SIZENESW;
+        if (edges & (EdgeLeft | EdgeRight)) return IDC_SIZEWE;
+        return IDC_SIZENS;
+    }
+
+    void ReportRectangle(POINT end)
+    {
+        RECT band = { min(g_bandStart.x, end.x), min(g_bandStart.y, end.y), max(g_bandStart.x, end.x), max(g_bandStart.y, end.y) };
+        if (band.right - band.left >= MinWidth && band.bottom - band.top >= MinHeight) SendEvent(EventKind::RectangleDrawn, -1, band, ToScreen(end));
+    }
+
+    bool StartPaintBatch()
+    {
+        if (g_paintBatchDepth >= 8) return false;
+        if (!g_paintBatchDepth)
+        {
+            if (!(GetWindowLongPtrW(g_list, GWL_STYLE) & WS_VISIBLE)) return false;
+            g_batchOwnerVisible = (GetWindowLongPtrW(g_defView, GWL_STYLE) & WS_VISIBLE) != 0;
+            if (g_batchOwnerVisible) SendMessageW(g_defView, WM_SETREDRAW, FALSE, 0);
+            SendMessageW(g_list, WM_SETREDRAW, FALSE, 0);
+            g_itemLayoutReusable = false;
+        }
+        g_paintBatchDepth++; g_profile.Batches++;
+        SetTimer(g_list, PaintBatchTimer, 300, nullptr);
+        return true;
+    }
+
+    void FinishPaintBatch()
+    {
+        bool active = g_paintBatchDepth > 0;
+        g_paintBatchDepth = 0;
+        KillTimer(g_list, PaintBatchTimer);
+        if (active)
+        {
+            SendMessageW(g_list, WM_SETREDRAW, TRUE, 0);
+            if (g_batchOwnerVisible) SendMessageW(g_defView, WM_SETREDRAW, TRUE, 0);
+            QueueFrame();
+        }
+        g_paintDeferred = false;
+    }
+
+    void EndPaintBatch()
+    {
+        if (g_paintBatchDepth == 1) FinishPaintBatch();
+        else if (g_paintBatchDepth > 1) g_paintBatchDepth--;
+    }
+
+    LRESULT CALLBACK ListProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR)
+    {
+        UINT previousMessage = g_currentListMessage; g_currentListMessage = message;
+        unsigned long long previousPaint = g_currentPaintSerial;
+        if (message == WM_PAINT) g_currentPaintSerial = ++g_paintSerial;
+        struct RestoreMessage { UINT Previous; unsigned long long Paint; ~RestoreMessage() { g_currentListMessage = Previous; g_currentPaintSerial = Paint; } } restore{previousMessage, previousPaint};
+        static const UINT queryPaint = RegisterWindowMessageW(QueryPaintMessage);
+        static const UINT diagnosticDrag = RegisterWindowMessageW(DiagnosticDragMessage);
+        static const UINT paintBatch = RegisterWindowMessageW(PaintBatchMessage);
+        static const UINT snapshot = RegisterWindowMessageW(SnapshotMessage);
+        if (message == FlushFrameMessage())
+        {
+            g_framePosted = false; KillTimer(hwnd, FlushFrameTimer); g_forceFrame = true;
+            InvalidateRect(hwnd, nullptr, FALSE); return 1;
+        }
+        if (message == snapshot) return wParam == g_state.ControllerProcessId && SendPositionsSnapshot(static_cast<int>(lParam)) ? 1 : 0;
+        if (message == paintBatch)
+        {
+            if (wParam != g_state.ControllerProcessId) return -1;
+            if (!g_layered) return -2;
+            if (lParam == 1)
+            {
+                if (!StartPaintBatch()) return -4;
+            }
+            else if (lParam == 0)
+            {
+                EndPaintBatch();
+            }
+            else return 0;
+            return 1;
+        }
+        // An isolated diagnostic supplies coordinates directly. Real or visibility-generated mouse messages must not
+        // replace those coordinates or accidentally activate desktop icons while the test is moving them.
+        if (g_state.DiagnosticMode && ((message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) || message == WM_CONTEXTMENU)) return 0;
+        if (message == WM_PAINT && (g_paintBatchDepth || g_framePosted))
+        {
+            // Folder-view COM calls can synchronously pump a full paint for each queried icon. Keep the last composed
+            // frame on screen until the short read/move transaction ends, then invalidate once. The timer is a fail-safe.
+            ValidateRect(hwnd, nullptr);
+            g_profile.SuppressedPaints++;
+            g_paintDeferred = true;
+            return 0;
+        }
+        if (message == WM_PAINT && g_layered && !g_forceFrame && !g_needsWakePaint && g_lastFrame && Ticks() - g_lastFrame < Frequency() / 60)
+        {
+            // Explorer can queue a repaint for each desktop item. Preserve the last composed frame while those requests
+            // drain, then paint the final state once. Measuring from frame completion also bounds expensive GDI frames.
+            ValidateRect(hwnd, nullptr);
+            if (!g_framePending)
+            {
+                g_framePending = true;
+                int delay = max(1, static_cast<int>((Frequency() / 60 - (Ticks() - g_lastFrame)) * 1000 / Frequency()) + 1);
+                SetTimer(hwnd, FrameTimer, delay, nullptr);
+            }
+            return 0;
+        }
+        if (message == diagnosticDrag)
+        {
+            // This API exists only for an explicitly opted-in, isolated diagnostic controller. It never injects input.
+            if (!g_state.DiagnosticMode) return 0;
+            int operation = static_cast<int>(wParam & 255), fence = static_cast<int>(wParam >> 8);
+            POINT point = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+            if (operation == 1)
+            {
+                if (g_drag != DragMode::None || fence < 0 || fence >= g_state.Count) return 0;
+                BeginDrag(DragMode::Move, fence, 0, point, false);
+            }
+            else if (operation == 2) { if (g_drag == DragMode::None) return 0; UpdateDrag(point); }
+            else if (operation == 3) EndDrag(true);
+            else if (operation == 4) EndDrag(false);
+            else if (operation == 6) { /* A diagnostic ping returns before Explorer's default message handling. */ }
+            else if (operation == 5)
+            {
+                ULONG_PTR ghost = reinterpret_cast<ULONG_PTR>(g_ghost);
+                RECT windowRect = {}; GetWindowRect(g_ghost, &windowRect);
+                std::vector<POINT> metrics = {{g_profile.Begin.MaxUs, g_profile.Update.Count},
+                    {g_profile.Update.MaxUs, g_profile.Update.TotalUs}, {g_profile.Preview.Count, g_profile.Preview.MaxUs},
+                    {g_profile.Paint.Count, g_profile.Paint.MaxUs}, {g_profile.Identities, g_profile.Commit.MaxUs},
+                    {g_profile.MaxPreviewGapUs, g_icons.LastFailure}, {g_profile.EnumerateUs, g_profile.PositionUs}, {g_profile.MovedItems, g_profile.NotifyUs},
+                    {g_previewError, windowRect.right - windowRect.left}, {windowRect.bottom - windowRect.top, IsIconic(g_ghost)},
+                    {g_profile.Batches, g_profile.SuppressedPaints}, {static_cast<LONG>(g_stackListMessage), static_cast<LONG>(g_stateMessage)},
+                    {g_profile.Replay.Count, g_profile.Replay.TotalUs}, {g_profile.Replay.MaxUs, g_profile.DirectReplays}};
+                for (USHORT i = 0; i < g_paintStackCount; i++)
+                {
+                    ULONG_PTR address = reinterpret_cast<ULONG_PTR>(g_paintStack[i]);
+                    metrics.push_back(POINT{static_cast<LONG>(address), static_cast<LONG>(address >> 32)});
+                }
+                SendEvent(EventKind::DragProfile, g_dragFence, g_dragRect, POINT{static_cast<LONG>(ghost), static_cast<LONG>(ghost >> 32)}, metrics);
+            }
+            else return 0;
+            return 1;
+        }
+        if (message == queryPaint)
+        {
+            RECT counts = { g_beginFrames, g_endFrames, g_bufferedFrames, g_lastDrawResult };
+            SendEvent(EventKind::PaintStatus, (g_layered ? 1 : 0) | (g_state.Count << 1), counts, POINT{g_icons.LastFailure, g_identityFailure});
+            return 1;
+        }
+        if (message == g_stateMessage)
+        {
+            if (g_drag != DragMode::None) { g_stateDeferred = true; return 1; }
+            bool wasHidingAll = g_state.HiddenAll != 0;
+            int oldOpacity = g_state.PresentationOpacity;
+            SharedFence hovered = g_hoverFence >= 0 ? g_state.Fences[g_hoverFence] : SharedFence{};
+            int previousHover = g_hoverFence;
+            ForgetAllFences();
+            ReadState();
+            g_forceFrame = true;
+            QueueFrame();
+            if (previousHover >= 0 && (previousHover >= g_state.Count || !g_state.Fences[previousHover].ExpandOnHover ||
+                !g_state.Fences[previousHover].RolledUp || !IsShown(g_state.Fences[previousHover]) ||
+                memcmp(&hovered, &g_state.Fences[previousHover], sizeof(SharedFence)) != 0)) SetHoverFence(-1);
+            ForgetAllFences();
+            // Hiding all icons or showing them again touches icons anywhere on the desktop.
+            if (wasHidingAll != (g_state.HiddenAll != 0) || oldOpacity != g_state.PresentationOpacity) RedrawAllItems();
+            return 1;
+        }
+        if (message == g_detachMessage)
+        {
+            Detach();
+            return 1;
+        }
+        POINT point = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+        if (g_state.PresentationOpacity < 255 && (message == WM_MOUSEMOVE || message == WM_KEYDOWN || message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN))
+        {
+            g_state.PresentationOpacity = 255;
+            g_needsWakePaint = true;
+            RedrawAllItems(); ForgetAllFences();
+            SendEvent(EventKind::DesktopActivity);
+        }
+        switch (message)
+        {
+        case WM_SETCURSOR:
+        {
+            POINT cursor;
+            GetCursorPos(&cursor);
+            ScreenToClient(hwnd, &cursor);
+            int fence = -1;
+            int edges = EdgesAt(cursor, &fence);
+            if (edges)
+            {
+                SetCursor(LoadCursorW(nullptr, CursorFor(edges)));
+                return TRUE;
+            }
+            if (HeaderAt(cursor) >= 0)
+            {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                return TRUE;
+            }
+            break;
+        }
+        case WM_LBUTTONDOWN:
+        {
+            int fence = -1;
+            if (int edges = EdgesAt(point, &fence))
+            {
+                BeginDrag(DragMode::Resize, fence, edges, point);
+                return 0;
+            }
+            fence = HeaderAt(point);
+            if (fence >= 0)
+            {
+                BeginDrag(DragMode::Move, fence, 0, point);
+                return 0;
+            }
+            bool inRolledBody = false;
+            FenceAt(point, &inRolledBody);
+            if (inRolledBody && !ItemAt(point)) break;
+            if (!ItemAt(point))
+            {
+                // Explorer draws its selection rectangle inside this call and returns when the button is released.
+                g_bandStart = point;
+                g_bandPossible = true;
+                LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+                if (g_bandPossible && !(GetKeyState(VK_LBUTTON) & 0x8000))
+                {
+                    g_bandPossible = false;
+                    POINT end;
+                    GetCursorPos(&end);
+                    ScreenToClient(hwnd, &end);
+                    ReportRectangle(end);
+                }
+                return result;
+            }
+            break;
+        }
+        case WM_MOUSEMOVE:
+            if (g_drag != DragMode::None)
+            {
+                UpdateDrag(point);
+                return 0;
+            }
+            UpdateHover(point);
+            break;
+        case WM_LBUTTONUP:
+            if (g_drag != DragMode::None)
+            {
+                EndDrag(true);
+                return 0;
+            }
+            if (g_bandPossible)
+            {
+                g_bandPossible = false;
+                ReportRectangle(point);
+            }
+            break;
+        case WM_CAPTURECHANGED:
+            if (g_drag != DragMode::None && reinterpret_cast<HWND>(lParam) != hwnd) EndDrag(false);
+            break;
+        case WM_LBUTTONDBLCLK:
+        {
+            int fence = HeaderAt(point);
+            if (fence >= 0)
+            {
+                SendEvent(EventKind::HeaderDoubleClick, fence, FullRect(g_state.Fences[fence]), ToScreen(point));
+                return 0;
+            }
+            if (!ItemAt(point))
+            {
+                bool inRolledBody = false;
+                if (FenceAt(point, &inRolledBody) < 0) SendEvent(EventKind::DesktopDoubleClick, -1, RECT{}, ToScreen(point));
+            }
+            break;
+        }
+        case WM_RBUTTONDOWN:
+            if (HeaderAt(point) >= 0) return 0;
+            break;
+        case WM_RBUTTONUP:
+        {
+            int fence = HeaderAt(point);
+            if (fence >= 0)
+            {
+                SendEvent(EventKind::HeaderMenu, fence, FullRect(g_state.Fences[fence]), ToScreen(point));
+                return 0;
+            }
+            break;
+        }
+        case WM_CONTEXTMENU:
+        {
+            POINT client = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+            ScreenToClient(hwnd, &client);
+            if (lParam != -1 && HeaderAt(client) >= 0) return 0;
+            break;
+        }
+        case LVM_SETITEMPOSITION:
+        case LVM_SETITEMPOSITION32:
+        {
+            g_itemLayoutReusable = false;
+            LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+            SetTimer(hwnd, PositionsTimer, 300, nullptr);
+            QueueFrame();
+            return result;
+        }
+        case WM_TIMER:
+            if (wParam == FlushFrameTimer)
+            {
+                KillTimer(hwnd, FlushFrameTimer); g_framePosted = false; g_forceFrame = true;
+                InvalidateRect(hwnd, nullptr, FALSE); return 0;
+            }
+            if (wParam == FrameTimer)
+            {
+                KillTimer(hwnd, FrameTimer); g_framePending = false; g_forceFrame = true;
+                InvalidateRect(hwnd, nullptr, FALSE); return 0;
+            }
+            if (wParam == PaintBatchTimer) { FinishPaintBatch(); return 0; }
+            if (wParam == PreviewTimer)
+            {
+                KillTimer(hwnd, PreviewTimer);
+                g_previewTimerPending = false;
+                if (g_drag != DragMode::None && (!g_lastPreviewValid || !EqualRect(&g_dragRect, &g_lastPreviewRect)))
+                {
+                    ShowGhost(g_dragRect); g_previewPacer.Presented(Ticks()); g_lastPreviewRect = g_dragRect; g_lastPreviewValid = true;
+                }
+                return 0;
+            }
+            if (wParam == HoverTimer)
+            {
+                if (!g_iconDragging && g_drag == DragMode::None)
+                {
+                    POINT cursor = {};
+                    GetCursorPos(&cursor);
+                    HWND underCursor = WindowFromPoint(cursor);
+                    if (underCursor != g_list && !IsChild(g_list, underCursor)) SetHoverFence(-1);
+                    else { ScreenToClient(hwnd, &cursor); UpdateHover(cursor); }
+                }
+                return 0;
+            }
+            if (wParam == PositionsTimer)
+            {
+                KillTimer(hwnd, PositionsTimer);
+                SendEvent(EventKind::PositionsChanged);
+                return 0;
+            }
+
+            break;
+        case WM_NCDESTROY:
+            Detach();
+            break;
+        }
+        if (message == LVM_SETITEMCOUNT || message == LVM_INSERTITEMW || message == LVM_INSERTITEMA || message == LVM_DELETEITEM ||
+            message == LVM_DELETEALLITEMS || message == LVM_SORTITEMS || message == LVM_SORTITEMSEX ||
+            message == LVM_ARRANGE || message == LVM_SETICONSPACING || message == LVM_SETVIEW || message == LVM_SETIMAGELIST ||
+            message == LVM_SETITEMA || message == LVM_SETITEMW || message == LVM_SETITEMTEXTA || message == LVM_SETITEMTEXTW ||
+            message == WM_SIZE || message == WM_SETFONT || message == WM_THEMECHANGED || message == WM_DPICHANGED || message == WM_STYLECHANGED) g_itemLayoutReusable = false;
+        return DefSubclassProc(hwnd, message, wParam, lParam);
+    }
+
+    void Detach()
+    {
+        if (!g_attached) return;
+        FinishPaintBatch();
+        KillTimer(g_list, FrameTimer); g_framePending = false; g_lastFrame = 0; g_forceFrame = true;
+        KillTimer(g_list, FlushFrameTimer); g_framePosted = false;
+        g_detachedForController = g_state.ControllerProcessId;
+        if (g_drag != DragMode::None) EndDrag(false);
+        DestroyGhost();
+        g_buffering = false;
+        KillTimer(g_list, PositionsTimer);
+        KillTimer(g_list, HoverTimer);
+        g_hoverFence = -1;
+        g_iconDragging = false;
+        // Render a plain icon frame before handing the windows back, restoring any hidden icons as well.
+        g_clearOnly = true;
+        ForgetAllFences();
+        bool wasHidingAll = g_state.HiddenAll != 0;
+        g_state.Count = 0;
+        g_state.HiddenAll = 0;
+        g_state.PresentationOpacity = 255;
+        if (wasHidingAll) RedrawAllItems();
+        UpdateWindow(g_list);
+        g_clearOnly = false;
+        RemoveWindowSubclass(g_defView, DefViewProc, SubclassId);
+        RemoveWindowSubclass(g_list, ListProc, SubclassId);
+        g_attached = false;
+        g_icons.Reset();
+        if (g_folderView) g_folderView->Release();
+        g_folderView = nullptr;
+        if (g_controllerWait) UnregisterWaitEx(g_controllerWait, nullptr);
+        g_controllerWait = nullptr;
+        if (g_controllerProcess) CloseHandle(g_controllerProcess);
+        g_controllerProcess = nullptr;
+        SendEvent(EventKind::Detached);
+    }
+
+    template<typename Work>
+    void WithAttachmentGuard(Work work)
+    {
+        if (g_attached || g_attaching) return;
+        g_attaching = true;
+        struct ResetAttempt { ~ResetAttempt() { g_attaching = false; } } reset;
+        work();
+    }
+
+    void Attach()
+    {
+        // Obtaining IFolderView can pump Explorer's message queue and re-enter the hook before attachment completes.
+        WithAttachmentGuard([]
+        {
+            HWND progman = FindWindowW(L"Progman", nullptr);
+            HWND defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
+            HWND worker = nullptr;
+            while (!defView && (worker = FindWindowExW(nullptr, worker, L"WorkerW", nullptr)) != nullptr)
+            {
+                defView = FindWindowExW(worker, nullptr, L"SHELLDLL_DefView", nullptr);
+            }
+            HWND list = defView ? FindWindowExW(defView, nullptr, L"SysListView32", L"FolderView") : nullptr;
+            if (!list || GetWindowThreadProcessId(list, nullptr) != GetCurrentThreadId()) return;
+            if (!ReadState() || g_state.ControllerProcessId == g_detachedForController) return;
+            // Stay loaded after Nax-Folders removes its hook, so a subclass procedure never points into unloaded code.
+            HMODULE self = nullptr;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&Attach), &self);
+            g_list = list;
+            g_defView = defView;
+            g_layered = (GetWindowLongPtrW(defView, GWL_EXSTYLE) & WS_EX_LAYERED) != 0;
+            g_controllerProcess = OpenProcess(SYNCHRONIZE, FALSE, g_state.ControllerProcessId);
+            if (!g_controllerProcess) return;
+            g_folderView = OpenDesktopFolderView();
+            if (!SetWindowSubclass(g_defView, DefViewProc, SubclassId, 0))
+            {
+                if (g_folderView) g_folderView->Release();
+                g_folderView = nullptr;
+                CloseHandle(g_controllerProcess);
+                g_controllerProcess = nullptr;
+                return;
+            }
+            if (!SetWindowSubclass(g_list, ListProc, SubclassId, 0))
+            {
+                RemoveWindowSubclass(g_defView, DefViewProc, SubclassId);
+                if (g_folderView) g_folderView->Release();
+                g_folderView = nullptr;
+                CloseHandle(g_controllerProcess);
+                g_controllerProcess = nullptr;
+                return;
+            }
+            RegisterWaitForSingleObject(&g_controllerWait, g_controllerProcess, ControllerEnded, nullptr, INFINITE, WT_EXECUTEONLYONCE);
+            g_attached = true;
+
+            g_instanceId = (GetTickCount() ^ (GetCurrentProcessId() << 16)) | 1;
+            g_dragSequence = 0;
+            ForgetAllFences();
+            if (g_state.HiddenAll) RedrawAllItems();
+            RECT instance = { 0, static_cast<LONG>(g_instanceId), 0, 0 };
+            SendEvent(EventKind::Attached, -1, instance, POINT{});
+        });
+    }
+}
+
+extern "C" __declspec(dllexport) LRESULT CALLBACK NaxFoldersHookProc(int code, WPARAM wParam, LPARAM lParam)
+{
+    if (code >= 0 && !g_attached) Attach();
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
+{
+    if (reason == DLL_PROCESS_ATTACH)
+    {
+        DisableThreadLibraryCalls(module);
+        g_instance = module;
+        g_stateMessage = RegisterWindowMessageW(StateChangedMessage);
+        g_detachMessage = RegisterWindowMessageW(DetachMessage);
+        g_dragMessage = RegisterWindowMessageW(DragMessage);
+    }
+    return TRUE;
+}

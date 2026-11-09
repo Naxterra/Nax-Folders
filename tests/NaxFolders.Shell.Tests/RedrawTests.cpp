@@ -1,0 +1,552 @@
+// Tests the actual native paint pipeline without attaching to Explorer or reading desktop data.
+#include "../../src/NaxFolders.Shell/NaxFolders.Shell.cpp"
+#include <cstdio>
+#include <stdexcept>
+#include <algorithm>
+
+namespace
+{
+    void Require(bool condition, const char* message) { if (!condition) throw std::runtime_error(message); }
+    constexpr DWORD Marker = 0xFF2468AC;
+    struct Surface
+    {
+        ArgbSurface Image{600, 300};
+        Surface() { Require(Image.Valid(), "DIB allocation failed"); Image.Clear(); }
+        void Mark(RECT rect)
+        {
+            for (int y = rect.top + 4; y < rect.top + 14; y++)
+                for (int x = rect.left + 4; x < rect.left + 14; x++) Image.Pixels[y * 600 + x] = Marker;
+        }
+        DWORD At(int x, int y) { GdiFlush(); return Image.Pixels[y * 600 + x]; }
+    };
+    RECT ItemRect(int index)
+    {
+        RECT rect = {LVIR_BOUNDS, 0, 0, 0};
+        Require(SendMessageW(g_list, LVM_GETITEMRECT, index, reinterpret_cast<LPARAM>(&rect)) != 0, "item rectangle unavailable");
+        return rect;
+    }
+    void Stage(HDC dc, DWORD stage, int index = 0)
+    {
+        NMLVCUSTOMDRAW draw = {};
+        draw.nmcd.hdr = {g_list, 1, NM_CUSTOMDRAW};
+        draw.nmcd.dwDrawStage = stage;
+        draw.nmcd.dwItemSpec = index;
+        draw.nmcd.hdc = dc;
+        SendMessageW(g_defView, WM_NOTIFY, 1, reinterpret_cast<LPARAM>(&draw));
+    }
+    void Frame(Surface& surface) { Stage(surface.Image.Dc, CDDS_PREPAINT); Stage(surface.Image.Dc, CDDS_POSTPAINT); GdiFlush(); }
+    void Reset()
+    {
+        SetWindowSubclass(g_list, ListProc, SubclassId, 0);
+        g_icons.Reset();
+        g_itemLayoutReusable = false;
+        g_state.DiagnosticMode = 0;
+        KillTimer(g_list, FrameTimer); g_lastFrame = 0; g_forceFrame = false; g_framePending = false;
+        KillTimer(g_list, FlushFrameTimer); g_framePosted = false;
+        g_state.HiddenAll = 0;
+        g_state.PresentationOpacity = 255;
+        g_previewActive = false;
+        g_state.Count = 1;
+        g_state.OwnerCount = 0;
+        g_hoverFence = -1;
+        g_iconDragging = false;
+        KillTimer(g_list, HoverTimer);
+        g_clearOnly = false;
+        g_state.Fences[0] = {40, 30, 430, 260, 0, 0, 1, 0xC01E1E2A, 0x40202020, 0xFFFFFFFF, L"Regression"};
+        SendMessageW(g_list, LVM_SETITEMPOSITION, 0, MAKELPARAM(100, 100));
+        g_icons.Reset();
+        KillTimer(g_list, FlushFrameTimer); g_framePosted = false;
+    }
+    void RetainedIcon()
+    {
+        Reset(); Surface surface;
+        RECT item = ItemRect(0); surface.Mark(item);
+        Frame(surface);
+        Require(surface.At(item.left + 5, item.top + 5) == Marker, "retained glyph overwritten by fence");
+        DWORD body = surface.At(420, 200);
+        Require((body >> 24) == 192, "fence background was not rendered");
+        for (int pass = 0; pass < 20; pass++) Frame(surface);
+        Require(surface.At(item.left + 5, item.top + 5) == Marker, "repeated paints damaged retained glyph");
+        Require(surface.At(420, 200) == body, "background opacity accumulated");
+    }
+    void MovedIcon()
+    {
+        Reset(); Surface surface; RECT before = ItemRect(0); surface.Mark(before); Frame(surface);
+        for (int pass = 0; pass < 30; pass++)
+        {
+            SendMessageW(g_list, LVM_SETITEMPOSITION, 0, MAKELPARAM(100 + pass % 2 * 80, 100));
+            int saved = SaveDC(surface.Image.Dc);
+            IntersectClipRect(surface.Image.Dc, 60, 50, 450, 280);
+            Frame(surface);
+            RestoreDC(surface.Image.Dc, saved);
+            RECT after = ItemRect(0);
+            Require(surface.At(after.left + 5, after.top + 5) == Marker, "moved glyph was not retained");
+        }
+    }
+    void ChangedItem()
+    {
+        Reset(); Surface surface; RECT item = ItemRect(0); surface.Mark(item); Frame(surface);
+        Stage(surface.Image.Dc, CDDS_PREPAINT);
+        Stage(surface.Image.Dc, CDDS_ITEMPREPAINT);
+        Require(surface.At(item.left + 5, item.top + 5) == 0, "dirty item must start transparent");
+        surface.Mark(item); // What Explorer's default item drawing supplies, including its actual alpha.
+        Stage(surface.Image.Dc, CDDS_POSTPAINT);
+        Frame(surface);
+        Require(surface.At(item.left + 5, item.top + 5) == Marker, "updated glyph was not retained");
+    }
+    void HideRestoreAndRemove()
+    {
+        Reset(); Surface surface; RECT item = ItemRect(0); surface.Mark(item); Frame(surface);
+        g_state.Fences[0].RolledUp = 1; Frame(surface);
+        Require(surface.At(item.left + 5, item.top + 5) == 0, "rolled-up icon remains visible");
+        g_state.Fences[0].RolledUp = 0; Frame(surface);
+        Require(surface.At(item.left + 5, item.top + 5) == Marker, "rolled-up icon did not return");
+        g_state.HiddenAll = 1; Frame(surface);
+        Require(surface.At(item.left + 5, item.top + 5) == 0, "quick-hidden icon remains visible");
+        g_state.HiddenAll = 0; g_clearOnly = true; Frame(surface);
+        Require(surface.At(item.left + 5, item.top + 5) == Marker, "detaching lost the icon");
+        Require(surface.At(420, 200) == 0, "detaching left fence background pixels");
+    }
+    void StableIds()
+    {
+        Reset(); Surface surface; RECT item = ItemRect(0); surface.Mark(item); Frame(surface);
+        LVITEMW insert = {}; insert.mask = LVIF_TEXT; insert.iItem = 0; wchar_t title[] = L"New icon"; insert.pszText = title;
+        SendMessageW(g_list, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&insert));
+        SendMessageW(g_list, LVM_SETITEMPOSITION, 0, MAKELPARAM(450, 30));
+        Frame(surface);
+        RECT oldIcon = ItemRect(1);
+        Require(surface.At(oldIcon.left + 5, oldIcon.top + 5) == Marker, "index change assigned pixels to the wrong item");
+        SendMessageW(g_list, LVM_DELETEITEM, 0, 0);
+    }
+    void TranslucentEdges()
+    {
+        Reset(); Surface surface; RECT item = ItemRect(0);
+        surface.Image.Pixels[(item.top + 5) * 600 + item.left + 5] = 0x80402010;
+        Frame(surface);
+        DWORD composed = surface.At(item.left + 5, item.top + 5);
+        for (int pass = 0; pass < 30; pass++) Frame(surface);
+        Require(surface.At(item.left + 5, item.top + 5) == composed, "antialiased glyph alpha accumulated");
+    }
+    void ComplexClip()
+    {
+        Reset(); Surface surface; RECT item = ItemRect(0); surface.Mark(item); Frame(surface);
+        DWORD expected = surface.At(item.left + 5, item.top + 5);
+        HRGN a = CreateRectRgn(item.left, item.top, item.left + 8, item.bottom);
+        HRGN b = CreateRectRgn(item.left + 12, item.top, item.right, item.bottom);
+        CombineRgn(a, a, b, RGN_OR);
+        SelectClipRgn(surface.Image.Dc, a);
+        Frame(surface);
+        SelectClipRgn(surface.Image.Dc, nullptr);
+        Frame(surface);
+        Require(surface.At(item.left + 5, item.top + 5) == expected && surface.At(item.left + 10, item.top + 5) == expected,
+            "clipped reads contaminated untouched cached pixels");
+        DeleteObject(a); DeleteObject(b);
+    }
+    void HoverReveal()
+    {
+        Reset(); Surface surface; RECT item = ItemRect(0); surface.Mark(item); Frame(surface);
+        g_state.Fences[0].RolledUp = 1; Frame(surface);
+        for (int pass = 0; pass < 30; pass++)
+        {
+            UpdateHover(POINT{100, 100});
+            Require(g_hoverFence == -1, "collapsed body must not open on its own");
+            UpdateHover(POINT{100, 40}); Frame(surface);
+            Require(g_hoverFence == 0 && !IsItemHidden(0), "header hover must reveal icons");
+            Require(surface.At(item.left + 5, item.top + 5) == Marker, "revealed glyph was lost");
+            UpdateHover(POINT{100, 100}); Frame(surface);
+            Require(g_hoverFence == 0, "moving into the revealed body must keep it open");
+            UpdateHover(POINT{500, 280}); Frame(surface);
+            Require(g_hoverFence == -1 && IsItemHidden(0), "leaving must hide the rolled icons");
+            Require(surface.At(item.left + 5, item.top + 5) == 0, "collapsed glyph remains visible");
+        }
+        Require(g_state.Fences[0].RolledUp == 1, "hover must not change the persisted roll state");
+        g_state.Fences[0].RolledUp = 0; Frame(surface);
+        Require(surface.At(item.left + 5, item.top + 5) == Marker, "reveal cycles corrupted the retained icon");
+    }
+    void HoverPolicy()
+    {
+        Reset(); g_state.Fences[0].RolledUp = 1; g_state.Fences[0].ExpandOnHover = 0;
+        UpdateHover(POINT{100, 40}); Require(g_hoverFence == -1, "disabled reveal must stay disabled");
+        g_state.Fences[0].ExpandOnHover = 1; g_state.HiddenAll = 1;
+        UpdateHover(POINT{100, 40}); Require(g_hoverFence == -1, "quick-hidden fence must not reveal");
+        g_state.Fences[0].KeepVisible = 1;
+        Require(IsItemHidden(0), "quick-hide exemption must not unroll a collapsed fence");
+        UpdateHover(POINT{100, 40}); Require(g_hoverFence == 0 && !IsItemHidden(0), "exempt fence may reveal on hover");
+        g_iconDragging = true; UpdateHover(POINT{500, 280});
+        Require(g_hoverFence == 0, "source must stay visible during Explorer's nested drag loop");
+        g_iconDragging = false; UpdateHover(POINT{500, 280});
+        Require(g_hoverFence == -1, "source may close after the drag");
+        g_state.HiddenAll = 0; g_state.Count = 2;
+        g_state.Fences[1] = g_state.Fences[0]; g_state.Fences[1].RolledUp = 0;
+        UpdateHover(POINT{100, 40}); Require(g_hoverFence == -1, "a foreground fence must block a covered header");
+    }
+    void AnchorSnap()
+    {
+        Reset(); g_state.AlignToGrid = 1; g_state.CellWidth = 76; g_state.CellHeight = 85;
+        g_state.GridOriginX = 22; g_state.GridOriginY = 2; g_state.Padding = 6; g_state.AnchorInset = 22;
+        RECT rect = {1000, 200, 1316, 408}; SnapMove(rect);
+        Require((rect.left + 6 + 22 - 22) % 76 == 0, "drag snapping ignored the image inset");
+        Require((rect.top + 32 + 3 - 2) % 85 == 0, "vertical drag snap changed");
+        Require(rect.right - rect.left == 4 * 76 + 12, "the inset consumed an icon column");
+        RECT again = rect; SnapMove(again); Require(EqualRect(&rect, &again), "native anchor snap is not stable");
+        g_state.AlignToGrid = 0;
+    }
+    void AttachmentReentrancy()
+    {
+        int entries = 0;
+        g_attached = false;
+        WithAttachmentGuard([&]
+        {
+            entries++;
+            WithAttachmentGuard([&] { entries++; });
+            Require(g_attaching, "a nested attempt released the outer attachment guard");
+        });
+        Require(entries == 1 && !g_attaching, "pumped messages re-entered attachment");
+        try { WithAttachmentGuard([] { throw std::runtime_error("attachment interrupted"); }); }
+        catch (const std::runtime_error&) { }
+        Require(!g_attaching, "an interrupted attempt permanently blocked attachment");
+        WithAttachmentGuard([&] { entries++; });
+        Require(entries == 2, "attachment cannot retry after an unsuccessful attempt");
+        g_attached = true;
+        WithAttachmentGuard([&] { entries++; });
+        Require(entries == 2, "an already attached module attempted attachment again");
+        g_attached = false;
+    }
+    void CachedDragLayout()
+    {
+        Reset(); Surface surface; RECT item = ItemRect(0); surface.Mark(item);
+        int lookups = 0;
+        auto identity = [&](int index) { lookups++; return ItemIdentity(index, nullptr); };
+        Require(g_icons.Begin(g_list, surface.Image.Dc, [](int) { return false; }, identity), "initial icon snapshot failed");
+        g_icons.End(surface.Image.Dc, [](HDC) {});
+        for (int frame = 0; frame < 120; frame++)
+        {
+            Require(g_icons.Begin(g_list, surface.Image.Dc, [](int) { return false; }, identity, true), "cached drag frame failed");
+            g_icons.End(surface.Image.Dc, [](HDC) {});
+        }
+        Require(lookups == 1, "drag frames repeated shell identity lookups");
+        SendMessageW(g_list, LVM_SETITEMPOSITION, 0, MAKELPARAM(180, 100));
+        Require(g_icons.Begin(g_list, surface.Image.Dc, [](int) { return false; }, identity, true), "changed layout failed");
+        Require(lookups == 2, "a changed position did not invalidate the cached layout");
+        g_icons.End(surface.Image.Dc, [](HDC) {});
+    }
+    void PreviewIncludesIcons()
+    {
+        Reset(); Surface surface; RECT item = ItemRect(0); surface.Mark(item); Frame(surface);
+        ArgbSurface preview(390, 230); preview.Clear();
+        RECT body = BodyRect(g_state.Fences[0]);
+        g_icons.BlendIcons(preview.Dc, 255, &body, POINT{-40, -30});
+        GdiFlush();
+        Require(preview.Pixels[(item.top + 5 - 30) * 390 + item.left + 5 - 40] == Marker, "drag snapshot omitted the actual icon glyph");
+    }
+    void OledFadePreservesIcons()
+    {
+        Reset(); Surface surface; RECT item = ItemRect(0); surface.Mark(item); Frame(surface);
+        for (int cycle = 0; cycle < 8; cycle++)
+        {
+            g_state.PresentationOpacity = 128; Frame(surface);
+            Require(surface.At(item.left + 5, item.top + 5) != Marker, "OLED dimming did not affect icons");
+            g_state.PresentationOpacity = 0; Frame(surface);
+            Require(surface.At(item.left + 5, item.top + 5) == 0 && surface.At(420, 200) == 0, "OLED sleep left static fence or icon pixels");
+            g_state.PresentationOpacity = 255; Frame(surface);
+            Require(surface.At(item.left + 5, item.top + 5) == Marker, "waking baked faded pixels into the icon cache");
+        }
+        g_state.PresentationOpacity = 0; g_state.Fences[0].KeepVisible = 1; Frame(surface);
+        Require(IsItemHidden(0), "a manual quick-hide exception bypassed OLED sleep");
+        g_state.PresentationOpacity = 255;
+    }
+    void SmoothDrag()
+    {
+        Reset(); Surface surface; surface.Mark(ItemRect(0)); Frame(surface);
+        BeginDrag(DragMode::Move, 0, 0, POINT{100, 40});
+        RECT sourceItem = ItemRect(0);
+        Require(g_dragIcons && g_dragIcons->Pixels[(sourceItem.top + 5 - g_dragOriginal.top) * g_dragIcons->Width + sourceItem.left + 5 - g_dragOriginal.left] == Marker,
+            "beginning a drag did not snapshot the icon glyph");
+        g_state.AlignToGrid = 1; g_state.CellWidth = 76; g_state.CellHeight = 85;
+        g_state.GridOriginX = 22; g_state.GridOriginY = 2; g_state.Padding = 6; g_state.AnchorInset = 22;
+        LARGE_INTEGER frequency, start, end; QueryPerformanceFrequency(&frequency); QueryPerformanceCounter(&start);
+        for (int pixel = 1; pixel <= 120; pixel++)
+        {
+            UpdateDrag(POINT{100 + pixel, 40 + pixel / 2});
+            Require(g_dragRect.left == g_dragOriginal.left + pixel, "dragging still jumps by whole icon cells");
+        }
+        QueryPerformanceCounter(&end);
+        double elapsed = (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart;
+        std::printf("Drag benchmark: 120 native updates %.2f ms\n", elapsed);
+        ListProc(g_list, g_stateMessage, 0, 0, SubclassId, 0);
+        Require(g_drag == DragMode::Move && g_stateDeferred, "a background state update cancelled the drag");
+        EndDrag(false); DestroyGhost();
+        Require(!g_previewActive && g_drag == DragMode::None, "cancel did not restore the source fence");
+        g_state.AlignToGrid = 0;
+    }
+    void OledInputWake()
+    {
+        Reset(); g_state.PresentationOpacity = 0;
+        ListProc(g_list, WM_MOUSEMOVE, 0, MAKELPARAM(500, 280), SubclassId, 0);
+        Require(g_state.PresentationOpacity == 255, "desktop input did not restore visibility immediately");
+    }
+    void DiagnosticOptIn()
+    {
+        Reset();
+        UINT command = RegisterWindowMessageW(DiagnosticDragMessage);
+        g_state.DiagnosticMode = 0;
+        Require(ListProc(g_list, command, 1, MAKELPARAM(100, 40), SubclassId, 0) == 0 && g_drag == DragMode::None,
+            "normal controller accepted diagnostic dragging");
+        g_state.DiagnosticMode = 1;
+        Require(ListProc(g_list, command, 1, MAKELPARAM(100, 40), SubclassId, 0) == 1 && g_drag == DragMode::Move,
+            "opted-in controller did not enter the production drag path");
+        Require(GetCapture() != g_list, "diagnostic dragging captured real pointer input");
+        ListProc(g_list, command, 4, 0, SubclassId, 0);
+        g_state.DiagnosticMode = 0;
+        Require(g_drag == DragMode::None, "diagnostic cancellation did not end the drag");
+    }
+    int redrawRequests, geometryRequests;
+    LRESULT CALLBACK CountRedraws(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR)
+    {
+        if (message == LVM_REDRAWITEMS) redrawRequests++;
+        if (message == LVM_GETITEMRECT) geometryRequests++;
+        return DefSubclassProc(window, message, wParam, lParam);
+    }
+    void BatchedInvalidation()
+    {
+        Reset();
+        for (int index = 1; index <= 30; index++)
+        {
+            LVITEMW item = {}; wchar_t title[] = L"Batch member";
+            item.mask = LVIF_TEXT | LVIF_IMAGE; item.iItem = index; item.pszText = title; item.iImage = 0;
+            SendMessageW(g_list, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&item));
+            SendMessageW(g_list, LVM_SETITEMPOSITION, index, MAKELPARAM(60 + index % 6 * 60, 80 + index / 6 * 30));
+        }
+        redrawRequests = 0; geometryRequests = 0;
+        SetWindowSubclass(g_list, CountRedraws, 0x4241, 0);
+        ForgetArea(RECT{0, 0, 600, 300});
+        RedrawAllItems();
+        Require(redrawRequests == 0 && geometryRequests == 0, "retained-surface invalidation queried or redrew every owner-data item");
+        g_layered = false;
+        ForgetArea(RECT{0, 0, 600, 300});
+        g_layered = true;
+        RemoveWindowSubclass(g_list, CountRedraws, 0x4241);
+        for (int index = 30; index >= 1; index--) SendMessageW(g_list, LVM_DELETEITEM, index, 0);
+        Require(redrawRequests == 1, "the classic fallback issued a redraw request per icon instead of one batch");
+    }
+    void PrecisePacing()
+    {
+        PreviewPacer pacer;
+        pacer.Reset(1000000, 60);
+        Require(pacer.Due(0), "the first preview should render immediately");
+        pacer.Presented(0);
+        Require(!pacer.Due(16000) && pacer.Due(16667), "60 Hz deadline is not precise");
+        Require(pacer.DelayMilliseconds(5000) == 12, "the timer must wait only the remaining interval");
+        pacer.Reset(1000000, 60);
+        int frames = 0;
+        for (int input = 0; input < 120; input++) if (pacer.Due(input * 8334LL)) { pacer.Presented(input * 8334LL); frames++; }
+        Require(frames == 60, "120 Hz input should produce 60 evenly spaced frames on a 60 Hz monitor");
+        pacer.Reset(1000000, 144); frames = 0;
+        for (int input = 0; input < 1000; input++) if (pacer.Due(input * 1000LL)) { pacer.Presented(input * 1000LL); frames++; }
+        Require(frames >= 142 && frames <= 144, "high-refresh previews are still limited to coarse 16 ms ticks");
+    }
+    void MonitorEdgeSnapping()
+    {
+        RECT area = {-1920, -200, 0, 840}; // Negative monitor origin, taskbar excluded.
+        for (int corner = 0; corner < 4; corner++)
+        {
+            int x = corner & 1 ? area.right - 400 - 9 : area.left + 9;
+            int y = corner & 2 ? area.bottom - 300 - 11 : area.top + 11;
+            RECT snapped = SnapEdges(RECT{x, y, x + 400, y + 300}, area, 16);
+            Require((corner & 1 ? snapped.right == area.right : snapped.left == area.left) &&
+                (corner & 2 ? snapped.bottom == area.bottom : snapped.top == area.top), "a corner failed to snap to both work-area edges");
+            Require(snapped.right - snapped.left == 400 && snapped.bottom - snapped.top == 300, "snapping resized the fence");
+        }
+        RECT free = {-1400, 200, -1000, 500};
+        RECT unchanged = SnapEdges(free, area, 16);
+        Require(EqualRect(&free, &unchanged), "distant edges attracted the fence");
+        RECT escaped = SnapEdges(RECT{-1903, 0, -1503, 300}, area, 16);
+        Require(escaped.left == -1903, "the fence could not escape the magnetic threshold");
+        RECT outside = SnapEdges(RECT{-1928, -210, -1528, 90}, area, 16);
+        Require(outside.left == area.left && outside.top == area.top, "small overshoots failed to snap back");
+        RECT scaled = SnapEdges(RECT{-1898, -178, -1498, 122}, area, 24);
+        Require(scaled.left == area.left && scaled.top == area.top, "scaled threshold failed");
+    }
+    void IdleIdentityCache()
+    {
+        Reset(); Surface surface; surface.Mark(ItemRect(0));
+        g_profile = {}; g_state.DiagnosticMode = 1;
+        Frame(surface);
+        geometryRequests = 0;
+        SetWindowSubclass(g_list, CountRedraws, 0x4241, 0);
+        for (int frame = 0; frame < 80; frame++) Frame(surface);
+        RemoveWindowSubclass(g_list, CountRedraws, 0x4241);
+        Require(g_profile.Identities == 1, "post-drop paints repeated identity lookups for an unchanged layout");
+        Require(geometryRequests == 0, "unchanged paints re-queried owner-data geometry and could re-invalidate the list");
+        SendMessageW(g_list, LVM_DELETEITEM, 0, 0);
+        LVITEMW item = {}; wchar_t title[] = L"Replacement";
+        item.mask = LVIF_TEXT | LVIF_IMAGE; item.pszText = title; item.iImage = 0;
+        SendMessageW(g_list, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&item));
+        SendMessageW(g_list, LVM_SETITEMPOSITION, 0, MAKELPARAM(60, 80));
+        Frame(surface);
+        Require(g_profile.Identities > 1, "same-count replacement failed to invalidate item identities");
+        int afterReplacement = g_profile.Identities;
+        for (int frame = 0; frame < 80; frame++) Frame(surface);
+        Require(g_profile.Identities == afterReplacement, "replacement layout failed to become reusable");
+        g_state.DiagnosticMode = 0;
+    }
+    void PumpedPaintBatch()
+    {
+        Reset(); Surface surface; RECT item = ItemRect(0); surface.Mark(item); Frame(surface);
+        UINT message = RegisterWindowMessageW(PaintBatchMessage);
+        LONG_PTR oldStyle = GetWindowLongPtrW(g_list, GWL_STYLE);
+        SetWindowLongPtrW(g_list, GWL_STYLE, oldStyle | WS_VISIBLE);
+        WPARAM owner = g_state.ControllerProcessId;
+        Require(ListProc(g_list, message, owner + 1, 1, SubclassId, 0) == -1, "an unrelated process paused the desktop");
+        Require(ListProc(g_list, message, owner, 1, SubclassId, 0) == 1, "paint transaction was refused");
+        ListProc(g_list, message, owner, 1, SubclassId, 0);
+        for (int paint = 0; paint < 80; paint++) ListProc(g_list, WM_PAINT, 0, 0, SubclassId, 0);
+        Require(g_paintDeferred && g_paintBatchDepth == 2, "pumped paints were not coalesced");
+        ListProc(g_list, message, owner, 0, SubclassId, 0);
+        Require(g_paintBatchDepth == 1 && g_paintDeferred, "a nested transaction ended the outer batch");
+        ListProc(g_list, message, owner, 0, SubclassId, 0);
+        Require(g_paintBatchDepth == 0 && !g_paintDeferred, "the final transaction failed to release repainting");
+        Require(GetWindowLongPtrW(g_list, GWL_STYLE) & WS_VISIBLE, "batching failed to restore window visibility");
+        Frame(surface);
+        Require(surface.At(item.left + 5, item.top + 5) == Marker, "batching lost retained icon pixels");
+        ListProc(g_list, message, owner, 1, SubclassId, 0);
+        ListProc(g_list, WM_PAINT, 0, 0, SubclassId, 0);
+        ListProc(g_list, WM_TIMER, PaintBatchTimer, 0, SubclassId, 0);
+        Require(g_paintBatchDepth == 0 && !g_paintDeferred, "the safety timeout failed to restore repainting");
+        g_drag = DragMode::Move;
+        Require(ListProc(g_list, message, owner, 1, SubclassId, 0) == 1, "a periodic read could not batch paints during fence movement");
+        ListProc(g_list, WM_PAINT, 0, 0, SubclassId, 0);
+        Require(g_paintDeferred, "periodic reads still repainted between every query during movement");
+        ListProc(g_list, message, owner, 0, SubclassId, 0);
+        g_drag = DragMode::None;
+        SetWindowLongPtrW(g_list, GWL_STYLE, oldStyle);
+        Require(ListProc(g_list, message, owner, 1, SubclassId, 0) == -4, "a previously hidden window entered a redraw transaction");
+    }
+    void SnapshotKeys()
+    {
+        Require(IdentityKey(L"") == 0xCBF29CE484222325ULL, "empty native key differs from managed key");
+        Require(IdentityKey(L"C:\\Desk\\Game.lnk") == 0xC5C232E2528E016CULL, "ASCII native key differs from managed key");
+        Require(IdentityKey(L"C:\\Desk\\\u00C4pfel \U0001F3AE.lnk") == 0x6087999A8E063B06ULL, "UTF-16 native key differs from managed key");
+        UINT message = RegisterWindowMessageW(SnapshotMessage);
+        Require(ListProc(g_list, message, g_state.ControllerProcessId + 1, 0, SubclassId, 0) == 0, "unrelated process requested a desktop snapshot");
+    }
+    void CoalescedFrames()
+    {
+        Reset(); Surface surface; surface.Mark(ItemRect(0)); Frame(surface);
+        int begun = g_beginFrames;
+        for (int paint = 0; paint < 80; paint++) ListProc(g_list, WM_PAINT, 0, 0, SubclassId, 0);
+        Require(g_framePending && g_beginFrames == begun, "a queued repaint storm bypassed frame pacing");
+        ListProc(g_list, WM_TIMER, FrameTimer, 0, SubclassId, 0);
+        Require(!g_framePending && g_forceFrame, "the final repaint was not requested");
+        Frame(surface);
+        Require(g_beginFrames == begun + 1 && !g_forceFrame, "the final state was not composed once");
+    }
+    void NestedPaintPasses()
+    {
+        Reset(); Surface surface; RECT item = ItemRect(0); surface.Mark(item); Frame(surface);
+        UINT message = g_currentListMessage; auto serial = g_currentPaintSerial;
+        g_currentListMessage = WM_PAINT; g_currentPaintSerial = 42; g_composedPaintSerial = 42;
+        g_lastFrame = Ticks() - Frequency(); g_forceFrame = true;
+        int begun = g_beginFrames;
+        Frame(surface);
+        Require(g_beginFrames == begun && g_framePending, "a late nested custom-draw pass recomposed the whole desktop");
+        Require(surface.At(item.left + 5, item.top + 5) == Marker, "replaying a nested pass lost icon pixels");
+        ListProc(g_list, WM_TIMER, FrameTimer, 0, SubclassId, 0);
+        g_currentPaintSerial = 43; Frame(surface);
+        Require(g_beginFrames == begun + 1, "the next independent paint did not refresh the final state");
+        g_currentListMessage = message; g_currentPaintSerial = serial;
+    }
+    void DeferredComposition()
+    {
+        Reset(); Surface surface; surface.Mark(ItemRect(0)); Frame(surface);
+        int begun = g_beginFrames;
+        QueueFrame();
+        for (int paint = 0; paint < 80; paint++) ListProc(g_list, WM_PAINT, 0, 0, SubclassId, 0);
+        Require(g_framePosted && g_beginFrames == begun, "deferred position updates recomposed a frame per item");
+        ListProc(g_list, FlushFrameMessage(), 0, 0, SubclassId, 0);
+        Require(!g_framePosted && g_forceFrame, "the queued final frame did not release repainting");
+        Frame(surface);
+        Require(g_beginFrames == begun + 1, "the final queued frame was not rendered");
+        QueueFrame(); ListProc(g_list, WM_TIMER, FlushFrameTimer, 0, SubclassId, 0);
+        Require(!g_framePosted, "the deferred frame safety timeout failed");
+    }
+    void CachedPresentationPixels()
+    {
+        Reset(); Surface source; RECT item = ItemRect(0); source.Mark(item); Frame(source);
+        ArgbSurface target(600, 300); target.Clear();
+        const DWORD untouched = 0xFF123456;
+        GdiFlush(); std::fill(target.Pixels, target.Pixels + 600 * 300, untouched);
+        HRGN first = CreateRectRgn(item.left, item.top, item.right, item.bottom);
+        HRGN second = CreateRectRgn(410, 180, 530, 240);
+        CombineRgn(first, first, second, RGN_OR); SelectClipRgn(target.Dc, first);
+        for (int replay = 0; replay < 20; replay++) Require(g_icons.Present(target.Dc), "cached presentation failed");
+        GdiFlush();
+        Require(target.Pixels[(item.top + 5) * 600 + item.left + 5] == Marker, "cached glyph alpha or orientation changed");
+        Require(target.Pixels[200 * 600 + 420] == source.At(420, 200), "cached translucent fence alpha changed");
+        Require(target.Pixels[200 * 600 + 500] == 0, "transparent space outside occupied rectangles was not cleared");
+        Require(target.Pixels[280 * 600 + 550] == untouched, "a complex clip overwrote an untouched region");
+        SelectClipRgn(target.Dc, nullptr); DeleteObject(first); DeleteObject(second);
+    }
+    void OverlappingOwnership()
+    {
+        Reset();
+        auto app = IdentityKey(L"C:\\Desk\\App.lnk"), game = IdentityKey(L"C:\\Desk\\Game.lnk");
+        g_state.OwnerCount = 2; g_state.Owners[0] = {app, 0}; g_state.Owners[1] = {game, 1};
+        Require(OwnerOfKey(app) == 0 && OwnerOfKey(game) == 1 && OwnerOfKey(IdentityKey(L"C:\\Desk\\Loose.lnk")) == -1,
+            "overlapping fence rectangles changed ownership or included a loose desktop item");
+        g_state.OwnerCount = 0;
+    }
+}
+int main()
+{
+    INITCOMMONCONTROLSEX controls = {sizeof(controls), ICC_LISTVIEW_CLASSES}; InitCommonControlsEx(&controls);
+    g_instance = GetModuleHandleW(nullptr);
+    g_defView = CreateWindowExW(0, L"STATIC", L"Private redraw test", WS_POPUP, 0, 0, 600, 300, nullptr, nullptr, g_instance, nullptr);
+    g_list = CreateWindowExW(0, WC_LISTVIEWW, L"Private icons", WS_CHILD | LVS_ICON, 0, 0, 600, 300, g_defView, nullptr, g_instance, nullptr);
+    HIMAGELIST images = ImageList_Create(32, 32, ILC_COLOR32, 1, 1); ImageList_AddIcon(images, LoadIconW(nullptr, IDI_INFORMATION));
+    SendMessageW(g_list, LVM_SETIMAGELIST, LVSIL_NORMAL, reinterpret_cast<LPARAM>(images));
+    LVITEMW item = {}; wchar_t title[] = L"Retained icon"; item.mask = LVIF_TEXT | LVIF_IMAGE; item.pszText = title; item.iImage = 0;
+    SendMessageW(g_list, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&item));
+    SetWindowSubclass(g_defView, DefViewProc, SubclassId, 0);
+    SetWindowSubclass(g_list, ListProc, SubclassId, 0);
+    g_layered = true; g_state.HeaderHeight = 32; g_state.FontHeight = 15; g_state.Count = 1;
+    int failed = 0;
+    auto run = [&](const char* name, const char* scenario, auto body)
+    {
+        try { body(); std::printf("RedrawTests.cpp::%s | %s | PASS\n", name, scenario); }
+        catch (const std::exception& error) { failed++; std::printf("RedrawTests.cpp::%s | %s | FAIL: %s\n", name, scenario, error.what()); }
+    };
+    run("retained_icons_survive_fence_repaint", "Background and retained glyph remain correct over twenty unchanged paints.", RetainedIcon);
+    run("retained_icons_survive_move_and_partial_repaint", "Thirty icon moves and clipped paints preserve the retained glyph.", MovedIcon);
+    run("changed_items_refresh_without_alpha_accumulation", "Explorer can repaint a dirty item onto transparent pixels and retain its new image.", ChangedItem);
+    run("hide_roll_and_detach_preserve_icons", "Hidden icons return and removing fences leaves no background trails.", HideRestoreAndRemove);
+    run("item_identity_survives_index_changes", "Inserting a new item does not transfer an existing icon's pixels to it.", StableIds);
+    run("translucent_edges_keep_their_alpha", "Thirty paints do not darken antialiased glyph edges.", TranslucentEdges);
+    run("complex_clip_preserves_untouched_pixels", "A disjoint paint region does not bake old backgrounds into cached glyphs.", ComplexClip);
+    run("hover_reveal_preserves_icons_and_roll_state", "Thirty header/body/leave cycles reveal retained icons without changing the saved roll state.", HoverReveal);
+    run("hover_obeys_visibility_setting_and_drag", "Reveal respects its setting, quick-hide, overlapping fences and an active icon drag.", HoverPolicy);
+    run("drag_snap_accounts_for_the_icon_anchor", "Native dragging aligns the image anchor while keeping four complete label cells inside the fence.", AnchorSnap);
+    run("attachment_resists_pumped_messages_and_allows_retry", "Nested COM message pumping enters once, exceptions release the guard and successful attachments stay attached.", AttachmentReentrancy);
+    run("drag_frames_reuse_shell_identity_until_layout_changes", "120 unchanged frames perform one identity lookup; a moved icon invalidates the snapshot.", CachedDragLayout);
+    run("drag_preview_contains_actual_icon_pixels", "The preview copies the retained Explorer glyph inside the fence body.", PreviewIncludesIcons);
+    run("oled_fade_sleep_and_wake_preserve_icons", "Eight dim/sleep/wake cycles clear all static pixels and restore original glyph alpha.", OledFadePreservesIcons);
+    run("drag_is_pixel_smooth_and_survives_state_publication", "120 pixel-sized moves remain smooth and background state updates cannot cancel the active drag.", SmoothDrag);
+    run("oled_mouse_input_wakes_immediately", "A desktop mouse event restores full content visibility in the native message handler.", OledInputWake);
+    run("desktop_drag_diagnostic_requires_opt_in", "Normal operation rejects the driver; isolated diagnostics run the real drag path without capturing pointer input.", DiagnosticOptIn);
+    run("area_invalidation_batches_all_member_icons", "Retained surfaces issue no owner-data geometry/redraw requests; the classic fallback batches thirty members once.", BatchedInvalidation);
+    run("preview_deadlines_follow_monitor_refresh", "Precise deadlines pace 60 Hz and 144 Hz motion and preserve only the remaining timer delay.", PrecisePacing);
+    run("monitor_edges_snap_all_corners_and_release", "All four corners, negative origins, small overshoots, scaling and escaping the threshold preserve fence size.", MonitorEdgeSnapping);
+    run("post_drop_paints_reuse_identity_and_detect_replacements", "Eighty unchanged idle paints resolve identity once; replacing an item at the same count invalidates the cache.", IdleIdentityCache);
+    run("shell_queries_coalesce_pumped_paints_and_always_resume", "Eighty paints coalesce, nested batches release correctly, unrelated callers are rejected, glyphs survive and the fail-safe resumes repainting.", PumpedPaintBatch);
+    run("native_snapshot_keys_match_managed_protocol", "ASCII and surrogate-pair keys match the managed wire format; unrelated snapshot requests are rejected.", SnapshotKeys);
+    run("queued_paints_schedule_one_final_frame", "Eighty immediate paint requests reuse the displayed frame and schedule a final complete repaint.", CoalescedFrames);
+    run("nested_custom_draw_passes_reuse_one_composition", "Even late nested custom-draw passes preserve the composed glyphs; the next independent paint refreshes the final state.", NestedPaintPasses);
+    run("position_update_queue_flushes_one_final_composition", "Eighty paints from queued position updates preserve the last frame, then one posted completion refreshes the final state with timeout recovery.", DeferredComposition);
+    run("cached_region_presentation_preserves_alpha_and_clip", "Twenty cache replays preserve glyph orientation and fence alpha, clear transparent space, and leave disjoint clipped regions untouched.", CachedPresentationPixels);
+    run("overlapping_fences_keep_separate_icon_ownership", "Native movement distinguishes Apps, Games and loose icons even when their fence rectangles overlap.", OverlappingOwnership);
+    KillTimer(g_list, HoverTimer);
+    RemoveWindowSubclass(g_list, ListProc, SubclassId);
+    RemoveWindowSubclass(g_defView, DefViewProc, SubclassId); DestroyWindow(g_defView); g_icons.Reset(); ImageList_Destroy(images);
+    if (g_font) DeleteObject(g_font);
+    return failed;
+}

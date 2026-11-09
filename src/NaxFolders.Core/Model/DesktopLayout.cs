@@ -30,6 +30,8 @@ public sealed class LayoutSettings
     public bool QuickHideOnDoubleClick { get; set; } = true;
     public bool SnapToGrid { get; set; } = true;
     public bool ApplyRulesToNewItems { get; set; } = true;
+    public bool AutoCategorizeAppsAndGames { get; set; } = true;
+    public bool OledMode { get; set; } = true;
 }
 
 public enum TabKind
@@ -66,6 +68,7 @@ public sealed class Fence
 
     public bool KeepVisibleOnQuickHide { get; set; }
     public bool ExpandOnHover { get; set; } = true;
+    public ItemCategory AutoCategory { get; set; }
 
     [JsonIgnore]
     public FenceTab CurrentTab => Tabs[Math.Clamp(ActiveTab, 0, Tabs.Count - 1)];
@@ -111,6 +114,7 @@ public sealed class SortRule
     public string NamePattern { get; set; } = "";
 
     public ItemKindFilter Kind { get; set; }
+    public ItemCategory Category { get; set; }
 
     /// <summary>Matches only items last changed at least this many days ago, or 0 to ignore the age.</summary>
     public int OlderThanDays { get; set; }
@@ -221,8 +225,12 @@ public readonly record struct RectD(double X, double Y, double Width, double Hei
 /// <summary>A desktop or folder item as the rules see it.</summary>
 public sealed record DesktopItem(string Id, string Name, ItemKind Kind, DateTime Modified)
 {
+    public string LaunchTarget { get; init; } = "";
+    public string LaunchArguments { get; init; } = "";
     public string Extension => Kind is ItemKind.File or ItemKind.Shortcut ? Path.GetExtension(Id).TrimStart('.').ToLowerInvariant() : "";
 }
+
+public enum ItemCategory { None, Apps, Games }
 
 public enum ItemKind
 {

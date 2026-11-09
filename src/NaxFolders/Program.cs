@@ -12,25 +12,13 @@ public static class Program
     private const string ShowEventName = @"Local\Naxterra.NaxFolders.Show";
     private const string ExitEventName = @"Local\Naxterra.NaxFolders.Exit";
 
-    /// <summary>Run by the app itself: waits for the given process to end and then gives Explorer its icons back.</summary>
-    internal const string GuardArgument = "--guard";
-
     /// <summary>Asks the running copy to end; used by the installer and uninstaller.</summary>
     private const string ExitArgument = "--exit";
-
-    /// <summary>Shows Explorer's desktop icons; used by the uninstaller after the app has ended.</summary>
-    private const string RestoreIconsArgument = "--restore-icons";
 
     [STAThread]
     private static int Main(string[] args)
     {
-        if (args.Length >= 2 && args[0] == GuardArgument && int.TryParse(args[1], out int processId)) return RunGuard(processId);
-        if (args.Contains(RestoreIconsArgument))
-        {
-            ExplorerDesktop.RestoreIcons();
-            return 0;
-        }
-
+        if (args.Length == 2 && args[0] == "--inspect-categories") return Diagnostics.CategoryInspection.Run(Path.GetFullPath(args[1]));
         using var instance = new Mutex(initiallyOwned: false, SingleInstanceName);
         bool owner;
         try
@@ -43,6 +31,7 @@ public static class Program
         }
         if (!owner)
         {
+            if (args.Contains("--self-test-redraw") || args.Contains("--self-test-desktop-drag")) return 2;
             if (args.Contains(ExitArgument)) return SignalAndWaitForExit(instance) ? 0 : 1;
             return Signal(ShowEventName) ? 0 : 1;
         }
@@ -54,6 +43,12 @@ public static class Program
 
         try
         {
+            int dragDiagnostic = Array.IndexOf(args, "--self-test-desktop-drag");
+            if (dragDiagnostic >= 0)
+                return dragDiagnostic + 1 < args.Length ? Diagnostics.DesktopDragSelfTest.Run(Path.GetFullPath(args[dragDiagnostic + 1]), args.Contains("--visual-drag-check")) : 2;
+            int diagnostic = Array.IndexOf(args, "--self-test-redraw");
+            if (diagnostic >= 0)
+                return diagnostic + 1 < args.Length ? Diagnostics.RedrawSelfTest.Run(Path.GetFullPath(args[diagnostic + 1]), args.Contains("--self-test-hover"), args.Contains("--self-test-oled")) : 2;
             return RunApp();
         }
         finally
@@ -74,11 +69,8 @@ public static class Program
             Log.Write("Unhandled: " + e.Exception);
             e.Handled = true;
         };
-        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
-        {
-            Log.Write("Fatal: " + e.ExceptionObject);
-            ExplorerDesktop.RestoreIcons();
-        };
+        // The Explorer module notices when this process ends and gives every icon back by itself.
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => Log.Write("Fatal: " + e.ExceptionObject);
         app.SessionEnding += (_, _) => controller.Shutdown();
         app.Exit += (_, _) => controller.Shutdown();
 
@@ -97,28 +89,6 @@ public static class Program
             exitWait.Unregister(null);
             controller.Shutdown();
         }
-    }
-
-    private static int RunGuard(int processId)
-    {
-        try
-        {
-            using Process process = Process.GetProcessById(processId);
-            process.WaitForExit();
-        }
-        catch (ArgumentException)
-        {
-            // Already gone.
-        }
-        // A new copy that started in the meantime hides the icons itself and must not be undone.
-        Thread.Sleep(1500);
-        if (Mutex.TryOpenExisting(SingleInstanceName, out Mutex? running))
-        {
-            running.Dispose();
-            return 0;
-        }
-        ExplorerDesktop.RestoreIcons();
-        return 0;
     }
 
     private static bool Signal(string name)

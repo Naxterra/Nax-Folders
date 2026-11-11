@@ -164,7 +164,7 @@ internal static class DesktopDragSelfTest
                 finally { probeCancellation.Cancel(); await probe; }
                 Profile settled = await ReadProfile();
                 // Watch the tail, not just the drop handler: repeated uploads several seconds later were invisible to
-                // the former latency-only check. The background is independent and ordinary icon paints are read-only.
+                // the former latency-only check. The background is independent and ordinary paints upload no full icon plane.
                 await Task.Delay(5000); CheckCancellation();
                 Profile profile = await ReadProfile();
                 int tailUploads = profile.Values[15].Y - settled.Values[15].Y;

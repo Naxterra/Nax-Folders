@@ -709,6 +709,62 @@ namespace
         Require(retained.Pixels[firstPixel] == 0xFF204080, "the actually repainted icon was not captured");
         Require(retained.Pixels[secondPixel] == Marker, "a single-item paint recaptured unrelated pixels from the full target");
     }
+    void ObservedItemReplacesOldPixels()
+    {
+        Reset(); Surface source; RECT item = ItemRect(0); source.Mark(item);
+        Require(g_backdrop.Update(g_list, g_defView, g_instance, 1, [](ArgbSurface& image) { PaintFences(image.Dc); }), "backdrop failed");
+        Frame(source);
+        for (int pass = 0; pass < 12; pass++)
+        {
+            Stage(source.Image.Dc, CDDS_PREPAINT);
+            Require(g_capturing && !g_buffering, "the ordinary Explorer paint path was not exercised");
+            Stage(source.Image.Dc, CDDS_ITEMPREPAINT);
+            GdiFlush();
+            // A changed glyph/shorter label does not cover all pixels of the previous item.
+            int x = item.left + (pass % 2 ? 4 : 20), y = item.top + 5;
+            source.Image.Pixels[y * 600 + x] = 0xFF804020;
+            Stage(source.Image.Dc, CDDS_ITEMPOSTPAINT);
+            Stage(source.Image.Dc, CDDS_POSTPAINT);
+            ArgbSurface retained(600, 300); retained.Clear(); g_icons.BlendIcons(retained.Dc); GdiFlush();
+            int oldX = item.left + (pass % 2 ? 20 : 4);
+            Require(source.At(oldX, y) == 0, "ordinary item paint left the previous glyph on Explorer's target");
+            Require(retained.Pixels[y * 600 + oldX] == 0, "ordinary item paint cached an old glyph/label beside the new one");
+            Require(retained.Pixels[y * 600 + x] == 0xFF804020, "replacement glyph was not captured");
+        }
+        Require(g_iconUploads == 0 && !g_framePosted && !g_framePending, "item refresh caused full-desktop uploads or a repaint loop");
+        g_needsWakePaint = true; g_state.PresentationOpacity = 128; Frame(source);
+        g_needsWakePaint = true; g_state.PresentationOpacity = 0; Frame(source);
+        g_needsWakePaint = true; g_state.PresentationOpacity = 255; Frame(source);
+        Require(source.At(item.left + 20, item.top + 5) == 0, "OLED wake restored a stale glyph");
+        Require(source.At(item.left + 4, item.top + 5) == 0xFF804020, "OLED wake lost the final replacement");
+        g_backdrop.Reset();
+    }
+    void ObservedClippedItemPreservesNeighbors()
+    {
+        Reset(); ExtraItems extra(1);
+        POINT next = {220, 100}; SendMessageW(g_list, LVM_SETITEMPOSITION32, 1, reinterpret_cast<LPARAM>(&next));
+        g_icons.Reset(); g_itemLayoutReusable = false; // Insertion/positioning can synchronously paint the private list.
+        Surface source; RECT first = ItemRect(0), second = ItemRect(1); source.Mark(first); source.Mark(second);
+        Frame(source);
+        Require(g_backdrop.Update(g_list, g_defView, g_instance, 1, [](ArgbSurface& image) { PaintFences(image.Dc); }), "backdrop failed");
+        ArgbSurface initial(600, 300); initial.Clear(); g_icons.BlendIcons(initial.Dc); GdiFlush();
+        Require(initial.Pixels[(first.top + 5) * 600 + first.left + 10] == Marker, "initial clipped test glyph was not cached");
+        HRGN a = CreateRectRgn(first.left, first.top, first.left + 8, first.bottom);
+        HRGN b = CreateRectRgn(first.left + 12, first.top, first.right, first.bottom);
+        CombineRgn(a, a, b, RGN_OR); SelectClipRgn(source.Image.Dc, a);
+        Stage(source.Image.Dc, CDDS_PREPAINT);
+        Require(g_capturing && !g_buffering, "the disjoint refresh did not exercise ordinary Explorer item drawing");
+        Stage(source.Image.Dc, CDDS_ITEMPREPAINT); // Explorer replaces this clipped item with transparency.
+        Stage(source.Image.Dc, CDDS_ITEMPOSTPAINT);
+        Stage(source.Image.Dc, CDDS_POSTPAINT);
+        SelectClipRgn(source.Image.Dc, nullptr);
+        Require(source.At(first.left + 10, first.top + 5) == Marker, "the source gap in a disjoint paint region was erased");
+        ArgbSurface retained(600, 300); retained.Clear(); g_icons.BlendIcons(retained.Dc); GdiFlush();
+        Require(retained.Pixels[(first.top + 5) * 600 + first.left + 5] == 0, "clipped replacement retained old glyph pixels");
+        Require(retained.Pixels[(first.top + 5) * 600 + first.left + 10] == Marker, "the gap in a disjoint paint region was erased");
+        Require(retained.Pixels[(second.top + 5) * 600 + second.left + 5] == Marker, "an unpainted neighboring icon changed");
+        DeleteObject(a); DeleteObject(b); g_backdrop.Reset();
+    }
     void PreviewWaitsForCompletedPaint()
     {
         for (bool commit : {false, true})
@@ -1081,6 +1137,8 @@ int main()
     run("read_only_shell_batches_do_not_toggle_visibility_or_redraw", "Eighty unchanged shell readings preserve geometry and drawing state; only actual positioning schedules a new frame.", ReadBatchDoesNotRepaint);
     run("independent_background_preserves_glyph_colors_and_alpha", "Compositing retains opaque and translucent glyph colors over light/dark wallpapers, including OLED opacity.", BackdropPreservesColors);
     run("ordinary_paint_captures_only_the_drawn_item", "A single-item repaint refreshes that glyph and leaves unrelated retained pixels untouched even with a full-viewport DC clip.", CaptureOnlyPaintedItem);
+    run("ordinary_item_refresh_replaces_old_glyph_and_label", "Twelve changes on the ordinary Explorer paint path remove previous pixels without full-desktop uploads, and OLED wake retains only the final glyph.", ObservedItemReplacesOldPixels);
+    run("ordinary_clipped_refresh_preserves_gaps_and_neighbors", "A disjoint item repaint removes stale glyph pixels while preserving the region gap and unpainted neighboring cells.", ObservedClippedItemPreservesNeighbors);
     run("preview_remains_until_replacement_paint_completes", "Drop and cancellation keep the preview through paint preparation, retire it exactly once after completion, and bound paint-failure recovery.", PreviewWaitsForCompletedPaint);
     run("layered_preview_motion_does_not_invalidate_desktop", "120 position-only moves reach exact pixels without desktop invalidation or bitmap uploads.", PreviewMotionDoesNotRepaintDesktop);
     run("unchanged_publications_do_not_change_presentation", "Sequence/controller metadata and unused entries preserve presentation; geometry, opacity and ownership changes are detected.", PublicationIdentityDoesNotChangePresentation);

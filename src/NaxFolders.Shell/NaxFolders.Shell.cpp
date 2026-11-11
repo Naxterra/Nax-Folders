@@ -913,6 +913,10 @@ namespace
                 if (g_renderBusy) return DefSubclassProc(hwnd, message, wParam, lParam);
                 if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && g_capturing)
                 {
+                    // Explorer may redraw just a changed glyph or a shorter label without erasing the previous
+                    // transparent item. Clear only this item's dirty region before its owner draws, otherwise those
+                    // old pixels enter the retained icon cache and reappear beside the new glyph after OLED wake.
+                    g_icons.BeforeItem(static_cast<int>(draw->nmcd.dwItemSpec), draw->nmcd.hdc);
                     LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
                     if (result & CDRF_SKIPDEFAULT) g_icons.CaptureItem(static_cast<int>(draw->nmcd.dwItemSpec), draw->nmcd.hdc);
                     return result | CDRF_NOTIFYPOSTPAINT;

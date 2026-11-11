@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.9
+
+- Apps and Games use a shared default grid when the category fences are created.
+- Added "Match Apps and Games layout" to give existing category fences the same columns, rows and frame size, preserving their monitor anchors and saving the previous arrangement.
+
 ## 0.1.8
 
 - The Explorer module no longer detaches in the middle of a shell call or a paint that processes other messages. A detach that arrives then waits until the call has returned, which removes two ways Explorer could crash when Nax-Folders exits.

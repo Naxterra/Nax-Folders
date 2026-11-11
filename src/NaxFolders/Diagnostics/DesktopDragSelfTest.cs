@@ -37,7 +37,7 @@ internal static class DesktopDragSelfTest
             PreviewRetireBlockedFlags = Values[18].X, PreviewRetireAttempts = Values[18].Y };
     }
 
-    public static int Run(string folder, bool visual, bool scroll = false, bool exitWhileScrolled = false, bool cornersOnly = false, bool contextMenu = false, bool contextOnly = false)
+    public static int Run(string folder, bool visual, bool scroll = false, bool exitWhileScrolled = false, bool cornersOnly = false, bool contextMenu = false, bool contextOnly = false, bool matchCategories = false)
     {
         if (Directory.Exists(folder)) return 2;
         Directory.CreateDirectory(folder);
@@ -50,7 +50,6 @@ internal static class DesktopDragSelfTest
             byte[] hash = SHA256.HashData(saved);
             File.WriteAllBytes(Path.Combine(folder, "production-layout-backup.json"), saved);
             DesktopLayout layout = LayoutJson.Deserialize(System.Text.Encoding.UTF8.GetString(saved));
-            layout.Settings.OledMode = false;
             layout.Settings.AutoCategorizeAppsAndGames = false;
             layout.Settings.ApplyRulesToNewItems = false;
             string scratch = Path.Combine(folder, "test-layout.json");
@@ -229,8 +228,16 @@ internal static class DesktopDragSelfTest
                     File.WriteAllText(scratch, LayoutJson.Serialize(layout));
                 }
                 controller.Start();
+                if (matchCategories) controller.MatchCategoryLayouts();
                 await WaitReady();
                 SharedState initial = ReadState();
+                if (matchCategories)
+                {
+                    var pair = initial.Fences.Take(initial.Count).ToArray();
+                    if (pair.Select(f => (f.Columns, f.VisibleRows, Width: f.Right - f.Left, Height: f.Bottom - f.Top)).Distinct().Count() != 1)
+                        throw new InvalidOperationException("Apps and Games did not receive a matching visual layout.");
+                    lines.Add("DesktopDragSelfTest::matched_category_layout | Apps and Games have the same columns, rows, width and height on the actual desktop. | PASS");
+                }
                 CheckFrameMargins(initial);
                 lines.Add("DesktopDragSelfTest::frame_margins | All free-positioned frames have complete cells, equal padding and a separate scrollbar gutter. | PASS");
                 using (var batch = new DesktopPaintBatch())
@@ -274,6 +281,11 @@ internal static class DesktopDragSelfTest
                     preview = new RedrawSelfTest.DesktopPreview(list, new PixelRect(monitor.WorkLeft - origin.X,
                         monitor.WorkTop - origin.Y, monitor.WorkLeft + monitor.WorkWidth - origin.X,
                         monitor.WorkTop + monitor.WorkHeight - origin.Y));
+                    if (matchCategories && initial.Count == 2)
+                    {
+                        PixelRect Rect(SharedFence f) => new(f.Left, f.Top, f.Right, f.Bottom);
+                        preview.ShowComparison(Rect(initial.Fences[0]), Rect(initial.Fences[1]));
+                    }
                     if (visual)
                     {
                         File.WriteAllText(Path.Combine(folder, "live-ready.txt"), "Observe the live desktop composition during all moves, without PrintWindow.");
@@ -330,6 +342,12 @@ internal static class DesktopDragSelfTest
                 }
                 if (visual && initial.Count > 0)
                 {
+                    if (matchCategories && initial.Count == 2)
+                    {
+                        SharedState final = ReadState();
+                        PixelRect Rect(SharedFence f) => new(f.Left, f.Top, f.Right, f.Bottom);
+                        preview?.ShowComparison(Rect(final.Fences[0]), Rect(final.Fences[1]));
+                    }
                     File.WriteAllText(Path.Combine(folder, "desktop-final-ready.txt"), "Inspect the ordinary desktop compositor after all drops; no PrintWindow was used.");
                     for (int wait = 0; wait < 480 && !File.Exists(Path.Combine(folder, "desktop-final-pass.txt")); wait++) { CheckCancellation(); await Task.Delay(250); }
                     if (!File.Exists(Path.Combine(folder, "desktop-final-pass.txt")) || File.ReadAllText(Path.Combine(folder, "desktop-final-pass.txt")).Trim() != "PASS")

@@ -8,6 +8,53 @@ internal static class CategoryAndOledTests
     public static void AddTo(List<(string File, string Name, string Scenario, Action Body)> tests)
     {
         void Add(string name, string scenario, Action action) => tests.Add(("CategoryAndOledTests.cs", name, scenario, action));
+        Add("category_layout_uses_one_grid_for_unequal_counts", "The former 37-app/39-game split and current 40/39 split both use eight columns and five rows, independent of category order.", () =>
+        {
+            var grid = new FenceGrid(32, 76, 85, 6, AnchorInset: 22);
+            foreach (int apps in new[] { 37, 40 })
+            {
+                var size = CategoryFenceLayout.Create([apps, 39], grid, 1720, 1392);
+                Check.That(size == new CategoryFenceLayout(8, 5, 620, 463), "category counts produced different visual layouts");
+                Check.That(CategoryFenceLayout.Create([39, apps], grid, 1720, 1392) == size, "category order changed the layout");
+                foreach (int count in new[] { apps, 39 })
+                {
+                    var view = FenceViewport.Create(grid, new(0, 0, size.Width, size.Height), count, 0);
+                    Check.That(view.Columns == 8 && view.Rows == 5 && !view.CanScroll, "the shared frame changed its icon grid or hid content");
+                }
+            }
+        });
+        Add("matching_category_frames_keeps_monitor_anchors", "Matching existing frames preserves their top-left and top-right monitor anchors without changing the requested grid.", () =>
+        {
+            var size = new CategoryFenceLayout(8, 5, 620, 463);
+            var area = new PixelRect(-1920, -200, 1520, 1192);
+            PixelRect[] original = [new(-1920, -200, -1376, 348), new(900, -200, 1520, 263)];
+            var matched = size.Place(original, [area, area]);
+            Check.That(matched[0] == new PixelRect(-1920, -200, -1300, 263) && matched[1] == original[1], "matching moved anchored categories");
+            Check.That(size.Place(matched, [area, area]).SequenceEqual(matched), "matching twice moved a frame");
+        });
+        Add("matching_adjacent_categories_retains_the_gap", "Growing the narrower category keeps adjacent frames separate with their original gap, and preserves intentional overlaps.", () =>
+        {
+            var size = new CategoryFenceLayout(8, 5, 620, 463);
+            var area = new PixelRect(0, 0, 3440, 1392);
+            var matched = size.Place([new(0, 0, 544, 548), new(552, 0, 1172, 463)], [area, area]);
+            Check.That(matched[0].Right + 8 == matched[1].Left, "matching overlapped adjacent categories or lost their gap");
+            var overlap = size.Place([new(0, 0, 544, 548), new(200, 0, 820, 463)], [area, area]);
+            Check.That(overlap[1].Left == 200, "an intentional overlap was rearranged");
+        });
+        Add("shared_category_grid_bounds_large_collections", "Large category collections share a bounded viewport and keep reachable overflow rows.", () =>
+        {
+            var grid = new FenceGrid(32, 76, 85, 6);
+            var size = CategoryFenceLayout.Create([500, 39], grid, 1720, 1392);
+            Check.That(size.Width <= 1720 && size.Height <= 1392, "the shared category frame left its work area");
+            var view = FenceViewport.Create(grid, new(0, 0, size.Width, size.Height), 500, 4095);
+            Check.That(view.Columns == size.Columns && view.Rows == size.Rows && view.FirstRow == view.MaxFirstRow && view.IsVisible(499), "the common grid lost the last overflow item");
+        });
+        Add("new_category_items_grow_the_common_grid", "The next application after a full 40-item layout adds a shared row while keeping eight columns and the same cell spacing.", () =>
+        {
+            var grid = new FenceGrid(32, 76, 85, 6);
+            var size = CategoryFenceLayout.Create([41, 39], grid, 1720, 1392);
+            Check.That(size == new CategoryFenceLayout(8, 6, 620, 548), "adding an item changed only one category's capacity");
+        });
         Add("launcher_game_uris_and_arguments", "Steam, Epic and Ubisoft game links and Steam/GOG launch arguments identify games.", () =>
         {
             foreach (var link in new[] { Link("A", "steam://rungameid/123"), Link("B", "com.epicgames.launcher://apps/a?foo=1&action=launch"), Link("C", "uplay://launch/123/0"), Link("D", "C:\\Steam\\steam.exe", "-silent -applaunch 123"), Link("E", "C:\\GOG\\GalaxyClient.exe", "/command=runGame /gameId=123"), Link("F", "battlenet://game/aris") })

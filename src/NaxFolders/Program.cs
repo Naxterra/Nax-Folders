@@ -11,6 +11,7 @@ public static class Program
     private const string SingleInstanceName = @"Local\Naxterra.NaxFolders.SingleInstance";
     private const string ShowEventName = @"Local\Naxterra.NaxFolders.Show";
     private const string ExitEventName = @"Local\Naxterra.NaxFolders.Exit";
+    private const string MatchEventName = @"Local\Naxterra.NaxFolders.MatchCategoryLayouts";
 
     /// <summary>Asks the running copy to end; used by the installer and uninstaller.</summary>
     private const string ExitArgument = "--exit";
@@ -33,6 +34,7 @@ public static class Program
         {
             if (args.Contains("--self-test-redraw") || args.Contains("--self-test-desktop-drag") || args.Contains("--self-test-recovery")) return 2;
             if (args.Contains(ExitArgument)) return SignalAndWaitForExit(instance) ? 0 : 1;
+            if (args.Contains("--match-category-layouts")) return Signal(MatchEventName) ? 0 : 1;
             return Signal(ShowEventName) ? 0 : 1;
         }
         if (args.Contains(ExitArgument))
@@ -51,11 +53,11 @@ public static class Program
                 return dragDiagnostic + 1 < args.Length ? Diagnostics.DesktopDragSelfTest.Run(Path.GetFullPath(args[dragDiagnostic + 1]),
                     args.Contains("--visual-drag-check"), args.Contains("--scroll-check"), args.Contains("--exit-while-scrolled"),
                     args.Contains("--corner-check-only"), args.Contains("--context-menu-check") || args.Contains("--context-menu-only"),
-                    args.Contains("--context-menu-only")) : 2;
+                    args.Contains("--context-menu-only"), args.Contains("--match-category-layouts")) : 2;
             int diagnostic = Array.IndexOf(args, "--self-test-redraw");
             if (diagnostic >= 0)
                 return diagnostic + 1 < args.Length ? Diagnostics.RedrawSelfTest.Run(Path.GetFullPath(args[diagnostic + 1]), args.Contains("--self-test-hover"), args.Contains("--self-test-oled")) : 2;
-            return RunApp();
+            return RunApp(args.Contains("--match-category-layouts"));
         }
         finally
         {
@@ -63,7 +65,7 @@ public static class Program
         }
     }
 
-    private static int RunApp()
+    private static int RunApp(bool matchCategoryLayouts)
     {
         // An elevated process does not receive Explorer's WM_COPYDATA (User Interface Privilege Isolation), so the module
         // could never report back. Refusing to start is clearer than warning about a failed attachment again and again.
@@ -90,17 +92,20 @@ public static class Program
 
         using var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
         using var exitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ExitEventName);
+        using var matchEvent = new EventWaitHandle(false, EventResetMode.AutoReset, MatchEventName);
         RegisteredWaitHandle showWait = ThreadPool.RegisterWaitForSingleObject(showEvent, (_, _) => app.Dispatcher.BeginInvoke(controller.ShowFromSecondStart), null, Timeout.Infinite, executeOnlyOnce: false);
         RegisteredWaitHandle exitWait = ThreadPool.RegisterWaitForSingleObject(exitEvent, (_, _) => app.Dispatcher.BeginInvoke(controller.Exit), null, Timeout.Infinite, executeOnlyOnce: true);
+        RegisteredWaitHandle matchWait = ThreadPool.RegisterWaitForSingleObject(matchEvent, (_, _) => app.Dispatcher.BeginInvoke(controller.MatchCategoryLayouts), null, Timeout.Infinite, executeOnlyOnce: false);
         try
         {
-            app.Startup += (_, _) => controller.Start();
+            app.Startup += (_, _) => { controller.Start(); if (matchCategoryLayouts) controller.MatchCategoryLayouts(); };
             return app.Run();
         }
         finally
         {
             showWait.Unregister(null);
             exitWait.Unregister(null);
+            matchWait.Unregister(null);
             controller.Shutdown();
         }
     }

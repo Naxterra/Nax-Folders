@@ -211,6 +211,7 @@ internal static class RedrawSelfTest
         private readonly Window _window;
         private readonly IntPtr _list;
         private IntPtr _thumbnail;
+        private readonly List<IntPtr> _comparisonThumbnails = [];
         private readonly double _scale;
         internal IntPtr Handle => new WindowInteropHelper(_window).Handle;
 
@@ -251,7 +252,36 @@ internal static class RedrawSelfTest
             Marshal.ThrowExceptionForHR(DwmUpdateThumbnailProperties(_thumbnail, ref properties));
         }
 
-        public void Dispose() { if (_thumbnail != IntPtr.Zero) DwmUnregisterThumbnail(_thumbnail); _thumbnail = IntPtr.Zero; _window.Close(); }
+        public void ShowComparison(PixelRect first, PixelRect second)
+        {
+            foreach (IntPtr old in _comparisonThumbnails) DwmUnregisterThumbnail(old);
+            _comparisonThumbnails.Clear();
+            Marshal.ThrowExceptionForHR(DwmRegisterThumbnail(new WindowInteropHelper(_window).Handle, ExplorerWindows.Progman, out IntPtr other));
+            _comparisonThumbnails.Add(other);
+            double scale = Math.Min(1, 1400.0 / (first.Width + second.Width));
+            _window.Title = "Apps and Games live desktop comparison";
+            _window.Width = (first.Width + second.Width) * scale + 60;
+            _window.Height = Math.Max(first.Height, second.Height) * scale + 100;
+            ((System.Windows.Controls.TextBlock)_window.Content).Text = "Apps and Games: actual desktop layout";
+            void Set(IntPtr thumbnail, PixelRect rect, int x)
+            {
+                var source = new Win32.POINT { X = rect.Left, Y = rect.Top };
+                ClientToScreen(_list, ref source); ScreenToClient(ExplorerWindows.Progman, ref source);
+                var properties = new ThumbnailProperties { Flags = 0x1F, Visible = true, Opacity = 255, SourceClientAreaOnly = true,
+                    Destination = new Win32.RECT { Left = x, Top = 40, Right = x + (int)(rect.Width * scale), Bottom = 40 + (int)(rect.Height * scale) },
+                    Source = new Win32.RECT { Left = source.X, Top = source.Y, Right = source.X + rect.Width, Bottom = source.Y + rect.Height } };
+                Marshal.ThrowExceptionForHR(DwmUpdateThumbnailProperties(thumbnail, ref properties));
+            }
+            Set(_thumbnail, first, 10); Set(other, second, 30 + (int)(first.Width * scale));
+        }
+
+        public void Dispose()
+        {
+            foreach (IntPtr thumbnail in _comparisonThumbnails) DwmUnregisterThumbnail(thumbnail);
+            _comparisonThumbnails.Clear();
+            if (_thumbnail != IntPtr.Zero) DwmUnregisterThumbnail(_thumbnail);
+            _thumbnail = IntPtr.Zero; _window.Close();
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]

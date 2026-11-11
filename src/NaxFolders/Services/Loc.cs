@@ -139,6 +139,8 @@ internal static class Loc
     public static string DesktopIconSize => T("Icon size", "Symbolgröße");
     public static string OpenDataFolder => T("Open data folder", "Datenordner öffnen");
     public static string SeparateAppsAndGames => T("Separate apps and games", "Apps und Spiele trennen");
+    public static string MatchCategoryLayouts => T("Match Apps and Games layout", "Layout von Apps und Spielen angleichen");
+    public static string BeforeMatchingCategories => T("Before matching Apps and Games layout", "Vor dem Angleichen von Apps und Spielen");
     public static string AutoCategories => T("Recognize and sort new apps and games automatically", "Neue Apps und Spiele automatisch erkennen und einsortieren");
     public static string OledMode => T("OLED mode: dark colors, fade after 1 minute, hide after 90 seconds", "OLED-Modus: dunkle Farben, nach 1 Minute abdunkeln, nach 90 Sekunden ausblenden");
     public static string OledExplanation => T("Fences and desktop icons return when you move the mouse or press a key. Wallpaper and taskbar are controlled by Windows.", "Bereiche und Desktop-Symbole kehren bei Mausbewegung oder Tastendruck zurück. Hintergrundbild und Taskleiste werden von Windows gesteuert.");

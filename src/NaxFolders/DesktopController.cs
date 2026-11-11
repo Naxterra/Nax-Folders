@@ -93,6 +93,7 @@ internal sealed class DesktopController
     private readonly List<(int X, int Y)> _droppedPositions = [];
     private ShellGrid? _publishedGrid;
     private bool _syncAgain;
+    private bool _matchCategoryLayoutsPending;
     private bool _saveFailedShown;
     private bool _shuttingDown;
     private bool _attachBlocked;
@@ -876,6 +877,17 @@ internal sealed class DesktopController
                 changed = true;
             }
             changed |= _layout.Fences.Sum(fence => fence.Tabs.Sum(tab => tab.Items.Count)) != before;
+            if (_matchCategoryLayoutsPending)
+            {
+                _matchCategoryLayoutsPending = false;
+                changed |= ApplyMatchingCategoryLayout(snapshot, savePrevious: true);
+            }
+            else if (MatchingCategoryIds(grid) is { Count: > 1 } matched && _layout.Fences.Where(f => matched.Contains(f.Id)).Any(f =>
+                FenceViewport.Create(grid, ToPixels(Current.Fences[f.Id]), ItemsTab(f).Items.Count(present.Contains), 0).CanScroll))
+            {
+                // Adding an item to a matched pair grows the common layout instead of changing only one category.
+                changed |= ApplyMatchingCategoryLayout(snapshot, savePrevious: false);
+            }
 
             var targets = new Dictionary<string, (int X, int Y)>(StringComparer.OrdinalIgnoreCase);
             bool grown = PlaceMembers(snapshot, grid, present, targets);
@@ -984,6 +996,7 @@ internal sealed class DesktopController
     private bool PlaceMembers(DesktopSnapshot snapshot, FenceGrid grid, ISet<string> present, Dictionary<string, (int X, int Y)> targets)
     {
         bool grown = false;
+        var matchedCategories = MatchingCategoryIds(grid);
         int ownerIndex = 0;
         foreach (Fence fence in _layout.Fences)
         {
@@ -992,7 +1005,7 @@ internal sealed class DesktopController
             PixelRect rect = ToPixels(placement);
             // Fences from before the grid was known, or from another monitor setup, snap to Explorer's grid once. The result
             // is compared after the placement was clamped to its monitor, so a fence that cannot snap stays as it is.
-            PixelRect sized = FenceViewport.FitSize(grid, rect, members.Count, WorkAreaPixels(rect));
+            PixelRect sized = matchedCategories.Contains(fence.Id) ? rect : FenceViewport.FitSize(grid, rect, members.Count, WorkAreaPixels(rect));
             FencePlacement snapped = FromPixels(grid.Snap(sized, WorkAreaPixels(sized)), placement.RolledUp);
             snapped.ScrollRow = placement.ScrollRow;
             if (ToPixels(snapped) != rect)
@@ -1158,6 +1171,7 @@ internal sealed class DesktopController
         menu.Add(Loc.ExpandOnHover, () => EditFence(fence, current => current.ExpandOnHover = !current.ExpandOnHover), isChecked: fence.ExpandOnHover);
         menu.Add(Loc.KeepVisible, () => EditFence(fence, current => current.KeepVisibleOnQuickHide = !current.KeepVisibleOnQuickHide), isChecked: fence.KeepVisibleOnQuickHide);
         menu.AddSeparator();
+        menu.Add(Loc.MatchCategoryLayouts, MatchCategoryLayouts, enabled: HasCategoryPair);
         menu.Add(Loc.DefaultFenceTitle + " …", NewFence);
         menu.Add(Loc.RemoveFence, () => RemoveFence(fence));
         menu.ShowAndRun(_diagnostic && DiagnosticMenuOwner != IntPtr.Zero ? DiagnosticMenuOwner : _messageWindow.Handle, x, y);
@@ -1173,6 +1187,7 @@ internal sealed class DesktopController
         menu.Add(Loc.DefaultFenceTitle + " …", NewFence);
         menu.Add(Loc.OrganizeDesktop, OrganizeDesktop);
         menu.Add(Loc.SeparateAppsAndGames, SeparateAppsAndGames);
+        menu.Add(Loc.MatchCategoryLayouts, MatchCategoryLayouts, enabled: HasCategoryPair);
         menu.Add(Loc.SortLoose, SortLoose, enabled: _layout.Rules.Count > 0);
         menu.Add(Loc.Rules, ShowRules);
         NativeMenu layouts = menu.AddSubmenu(Loc.Layouts);
@@ -1226,16 +1241,72 @@ internal sealed class DesktopController
 
     private void PlaceCategoryFences(IReadOnlyList<Fence> created, DesktopSnapshot snapshot)
     {
+        if (created.Count == 0) return;
         FenceGrid grid = Grid(snapshot);
+        var present = snapshot.Positions.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var size = CategoryFenceLayout.Create(_layout.Fences.Where(f => f.AutoCategory is ItemCategory.Apps or ItemCategory.Games)
+            .Select(f => ItemsTab(f).Items.Count(present.Contains)),
+            grid, Primary.WorkWidth / 2, Primary.WorkHeight);
         foreach (Fence fence in created) Current.Fences.Remove(fence.Id);
         foreach (Fence fence in created)
         {
-            int count = snapshot.Items.Count(item => AppCategories.Recognize(item) == fence.AutoCategory);
-            int columns = Math.Clamp((int)Math.Ceiling(Math.Sqrt(Math.Max(1, count) * 1.3)), 3, Math.Max(3, Primary.WorkWidth / (2 * grid.CellWidth)));
-            int rows = Math.Max(1, (count + columns - 1) / columns);
-            Current.Fences[fence.Id] = NewFencePlacement(Primary, (columns * grid.CellWidth + 2 * grid.Padding) / Primary.Scale,
-                (rows * grid.CellHeight + grid.HeaderHeight + grid.Padding) / Primary.Scale);
+            Current.Fences[fence.Id] = NewFencePlacement(Primary, size.Width / Primary.Scale, size.Height / Primary.Scale);
         }
+    }
+
+    private bool HasCategoryPair => _layout.Fences.Any(f => f.AutoCategory == ItemCategory.Apps) && _layout.Fences.Any(f => f.AutoCategory == ItemCategory.Games);
+
+    private HashSet<Guid> MatchingCategoryIds(FenceGrid grid)
+    {
+        if (!HasCategoryPair) return [];
+        var categories = _layout.Fences.Where(f => f.AutoCategory is ItemCategory.Apps or ItemCategory.Games && Current.Fences.ContainsKey(f.Id)).ToArray();
+        if (categories.Length < 2) return [];
+        PixelRect first = ToPixels(Current.Fences[categories[0].Id]);
+        int body = first.Height - grid.HeaderHeight - grid.Padding, cells = first.Width - 2 * grid.Padding;
+        if (body < grid.CellHeight || body % grid.CellHeight != 0 ||
+            (cells % grid.CellWidth != 0 && (cells - FenceViewport.ScrollbarWidth) % grid.CellWidth != 0)) return [];
+        return categories.Length > 1 && categories.Select(f => ToPixels(Current.Fences[f.Id])).Select(r => (r.Width, r.Height)).Distinct().Count() == 1
+            ? categories.Select(f => f.Id).ToHashSet() : [];
+    }
+
+    public void MatchCategoryLayouts()
+    {
+        if (!HasCategoryPair) return;
+        if (_snapshot is not { } snapshot) { _matchCategoryLayoutsPending = true; return; }
+        if (ApplyMatchingCategoryLayout(snapshot, savePrevious: true))
+        {
+            _dragGeneration++;
+            EnsureFencePlacements(); ScheduleSave(); Publish(); Restart(_syncTimer);
+        }
+    }
+
+    private bool ApplyMatchingCategoryLayout(DesktopSnapshot snapshot, bool savePrevious)
+    {
+        var fences = _layout.Fences.Where(f => f.AutoCategory is ItemCategory.Apps or ItemCategory.Games && Current.Fences.ContainsKey(f.Id)).ToArray();
+        if (fences.Length < 2) return false;
+        var present = snapshot.Positions.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var rectangles = fences.Select(f => ToPixels(Current.Fences[f.Id])).ToArray();
+        var areas = rectangles.Select(WorkAreaPixels).ToArray();
+        var size = CategoryFenceLayout.Create(fences.Select(f => ItemsTab(f).Items.Count(present.Contains)), Grid(snapshot),
+            areas.Min(a => a.Width) / 2, areas.Min(a => a.Height));
+        var matched = size.Place(rectangles, areas);
+        if (matched.SequenceEqual(rectangles)) return false;
+        if (savePrevious)
+        {
+            RecordUndo();
+            LayoutEditor.SaveSnapshot(_layout, Loc.BeforeMatchingCategories, Current, DateTime.Now);
+        }
+        bool changed = false;
+        for (int i = 0; i < fences.Length; i++)
+        {
+            if (matched[i] == rectangles[i]) continue;
+            FencePlacement previous = Current.Fences[fences[i].Id];
+            var next = FromPixels(matched[i], previous.RolledUp);
+            next.ScrollRow = previous.ScrollRow;
+            Current.Fences[fences[i].Id] = next;
+            changed = true;
+        }
+        return changed;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1244,6 +1315,7 @@ internal sealed class DesktopController
 
     private void UpdatePresentation(bool wake = false)
     {
+        if (_diagnostic) return; // Observe the user's OLED colors without inactivity hiding the test desktop.
         if (_shuttingDown) return;
         var input = new LastInput { Size = (uint)Marshal.SizeOf<LastInput>() };
         if (!GetLastInputInfo(ref input)) return;

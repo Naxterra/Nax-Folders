@@ -9,6 +9,7 @@ A desktop organizer for Windows 10 and 11. Nax-Folders groups Explorer's desktop
 - **Scrolling** keeps fences at the size you choose. Use the mouse wheel or drag the scrollbar to reach additional rows. Scroll positions are saved with each monitor layout.
 - **Draw a fence.** Drawing a selection rectangle on the empty desktop offers to create a fence right there, either with the selected loose icons in their desktop order or empty.
 - **Apps and Games** can be separated using local shortcut targets and game-launch links. Automatic categorization can handle new desktop items, and a layout snapshot is saved before separating existing items.
+- **Matching category layout** gives Apps and Games the same columns, rows and frame size while keeping their monitor anchors. Use "Match Apps and Games layout" in a fence or tray menu. New category fences use one shared default layout.
 - **OLED mode** uses dark fence colors and softer titles, fades fences and desktop icons after one minute of inactivity, and hides them after ninety seconds. Desktop input restores them. Wallpaper and taskbar appearance remain Windows settings.
 - **Sorting rules.** New desktop items go into the right fence by file type, name pattern, kind (files, folders, shortcuts) or age. Rules apply only to new items and to loose icons when asked, so an icon the user placed by hand is never moved again.
 - **Organize desktop automatically** creates fences and rules for the kinds of items on the desktop (programs, folders, documents, pictures, music and videos, archives and installers) and sorts the loose icons into them.
@@ -53,6 +54,7 @@ The installer needs Inno Setup 7 at `%LOCALAPPDATA%\Programs\Inno Setup 7\ISCC.e
 Command line options of `Nax-Folders.exe`:
 
 - `--exit` asks the running copy to end and waits for it.
+- `--match-category-layouts` matches the Apps and Games layout, saving the previous arrangement first. It also works while the app is running.
 
 ## Projects
 

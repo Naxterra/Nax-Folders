@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.11
+
+- Fixed OLED protection hiding and repeatedly flashing desktop content after sleep on .NET 11. Idle detection now uses the same Windows uptime clock as the last-input timestamp, including counter rollover and slightly future input timestamps.
+
 ## 0.1.10
 
 - Changed desktop icons and labels replace their previous pixels instead of leaving faint copies in the gaps between items. The affected item is cleared within its paint region, preserving neighboring icons and partial repaints without uploading the full desktop.

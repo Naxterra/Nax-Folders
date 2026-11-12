@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/NaxFolders.Core/NaxFolders.Core.csproj" />
+    <Compile Include="../../src/NaxFolders/Native/WindowsIdleTime.cs" Link="WindowsIdleTime.cs" />
   </ItemGroup>
 </Project>

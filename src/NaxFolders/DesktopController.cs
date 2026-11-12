@@ -1309,18 +1309,13 @@ internal sealed class DesktopController
         return changed;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct LastInput { public uint Size; public uint Time; }
-    [DllImport("user32.dll")] private static extern bool GetLastInputInfo(ref LastInput info);
-
     private void UpdatePresentation(bool wake = false)
     {
         if (_diagnostic) return; // Observe the user's OLED colors without inactivity hiding the test desktop.
         if (_shuttingDown) return;
-        var input = new LastInput { Size = (uint)Marshal.SizeOf<LastInput>() };
-        if (!GetLastInputInfo(ref input)) return;
-        uint elapsed = unchecked((uint)Environment.TickCount64 - input.Time);
-        int opacity = OledProtection.Opacity(_layout.Settings.OledMode, wake ? TimeSpan.Zero : TimeSpan.FromMilliseconds(elapsed));
+        TimeSpan idle = TimeSpan.Zero;
+        if (!wake && !WindowsIdleTime.TryRead(out idle)) return;
+        int opacity = OledProtection.Opacity(_layout.Settings.OledMode, idle);
         if (opacity == _presentationOpacity) return;
         _presentationOpacity = opacity;
         Publish();

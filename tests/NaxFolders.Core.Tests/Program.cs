@@ -13,6 +13,7 @@ FenceGridTests.AddTo(tests);
 RegressionTests.AddTo(tests);
 DropRegressionTests.AddTo(tests);
 CategoryAndOledTests.AddTo(tests);
+InputIdleTests.AddTo(tests);
 SnapshotTests.AddTo(tests);
 ViewportTests.AddTo(tests);
 

@@ -19,6 +19,11 @@ internal static class InputIdleTests
             Check.That(WindowsIdleTime.Since(10_000, uint.MaxValue - 1_499).TotalMilliseconds == 11_500, "32-bit uptime rollover changed the idle interval");
             Check.That(WindowsIdleTime.Since(10_000, 10_016) == TimeSpan.Zero, "a future input tick underflowed");
             Check.That(WindowsIdleTime.Since(10_000, 10_000) == TimeSpan.Zero, "current input was not active");
+            // Weeks without input keep OLED content hidden; only a timestamp up to a minute ahead counts as activity.
+            const uint uptime = 3_000_000_000, thirtyDays = 2_592_000_000;
+            Check.That(WindowsIdleTime.Since(uptime, uptime - thirtyDays).TotalDays == 30 && OledProtection.Opacity(true, WindowsIdleTime.Since(uptime, uptime - thirtyDays)) == 0,
+                "thirty days without input showed OLED content again");
+            Check.That(WindowsIdleTime.Since(10_000, 10_000 + 60_000) == TimeSpan.Zero, "an input timestamp a minute ahead was not activity");
         }));
         if (OperatingSystem.IsWindows()) tests.Add(("InputIdleTests.cs", "actual_idle_reader_matches_win32_after_resume", "The production idle reader agrees with Win32 input/uptime on the running .NET runtime, even when managed uptime excludes sleep.", () =>
         {

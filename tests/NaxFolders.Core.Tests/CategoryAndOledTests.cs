@@ -49,6 +49,31 @@ internal static class CategoryAndOledTests
             var view = FenceViewport.Create(grid, new(0, 0, size.Width, size.Height), 500, 4095);
             Check.That(view.Columns == size.Columns && view.Rows == size.Rows && view.FirstRow == view.MaxFirstRow && view.IsVisible(499), "the common grid lost the last overflow item");
         });
+        Add("new_item_in_a_matched_pair_keeps_the_users_columns", "A new item that overflows a matched pair the user made ten columns wide adds a row and keeps the ten columns, while a pair that already scrolled, or an icon dragged in, keeps its size.", () =>
+        {
+            var grid = new FenceGrid(32, 76, 85, 6);
+            var wide = new PixelRect(0, 0, 10 * 76 + 12, 85 + 38);
+            Check.That(CategoryFenceLayout.ColumnsOf(wide, grid) == 10, "the columns of a frame were misread");
+            Check.That(CategoryFenceLayout.ShouldGrow(grid, wide, 10, 11), "a new item that overflowed the pair did not grow it");
+            var grown = CategoryFenceLayout.Grow(CategoryFenceLayout.ColumnsOf(wide, grid), CategoryFenceLayout.RowsOf(wide, grid), [11], [11, 4], grid, 1392);
+            Check.That(grown == new CategoryFenceLayout(10, 2, 772, 208), "growing the pair changed its columns");
+            // Apps already scrolls with 60 items at the 10 x 2 size the user chose; a 21st game adds the one row Games
+            // needs, instead of pulling both frames to the full height Apps would need.
+            var oneRow = CategoryFenceLayout.Grow(10, 2, [21], [60, 21], grid, 1392);
+            Check.That(oneRow == new CategoryFenceLayout(10, 3, 784, 293), "a frame that already scrolled decided the growth of the pair");
+            Check.That(!CategoryFenceLayout.ShouldGrow(grid, wide, 12, 13), "a pair the user keeps small and scrolling was grown");
+            Check.That(!CategoryFenceLayout.ShouldGrow(grid, wide, 11, 11), "an icon dragged into a full fence grew the pair");
+            var withGutter = new PixelRect(0, 0, 10 * 76 + 12 + FenceViewport.ScrollbarWidth, 85 + 38);
+            Check.That(CategoryFenceLayout.ColumnsOf(withGutter, grid) == 10, "a scrollbar gutter was counted as a column");
+        });
+        Add("diagonal_categories_move_once_when_they_grow", "When the grown frames of two diagonally placed categories overlap, the lower one moves to the right once and the first move is not overwritten.", () =>
+        {
+            var size = new CategoryFenceLayout(8, 5, 620, 463);
+            var area = new PixelRect(0, 0, 3440, 1392);
+            var matched = size.Place([new(0, 0, 300, 300), new(310, 310, 610, 610)], [area, area]);
+            Check.That(matched[0] == new PixelRect(0, 0, 620, 463), "the upper frame moved");
+            Check.That(matched[1] == new PixelRect(630, 310, 1250, 773), "the lower frame was moved twice or the first move was lost");
+        });
         Add("new_category_items_grow_the_common_grid", "The next application after a full 40-item layout adds a shared row while keeping eight columns and the same cell spacing.", () =>
         {
             var grid = new FenceGrid(32, 76, 85, 6);

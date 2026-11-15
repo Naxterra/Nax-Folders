@@ -231,9 +231,13 @@ internal static class DesktopDragSelfTest
                 if (matchCategories) controller.MatchCategoryLayouts();
                 await WaitReady();
                 SharedState initial = ReadState();
+                int[] categories = [];
                 if (matchCategories)
                 {
-                    var pair = initial.Fences.Take(initial.Count).ToArray();
+                    // Only the Apps and Games fences are compared; a copied production layout usually has other fences too.
+                    categories = controller.DiagnosticCategoryIndexes.Where(index => index < initial.Count).ToArray();
+                    var pair = categories.Select(index => initial.Fences[index]).ToArray();
+                    if (pair.Length < 2) throw new InvalidOperationException("The test layout has no Apps and Games fences to compare.");
                     if (pair.Select(f => (f.Columns, f.VisibleRows, Width: f.Right - f.Left, Height: f.Bottom - f.Top)).Distinct().Count() != 1)
                         throw new InvalidOperationException("Apps and Games did not receive a matching visual layout.");
                     lines.Add("DesktopDragSelfTest::matched_category_layout | Apps and Games have the same columns, rows, width and height on the actual desktop. | PASS");
@@ -281,10 +285,10 @@ internal static class DesktopDragSelfTest
                     preview = new RedrawSelfTest.DesktopPreview(list, new PixelRect(monitor.WorkLeft - origin.X,
                         monitor.WorkTop - origin.Y, monitor.WorkLeft + monitor.WorkWidth - origin.X,
                         monitor.WorkTop + monitor.WorkHeight - origin.Y));
-                    if (matchCategories && initial.Count == 2)
+                    if (categories.Length == 2)
                     {
                         PixelRect Rect(SharedFence f) => new(f.Left, f.Top, f.Right, f.Bottom);
-                        preview.ShowComparison(Rect(initial.Fences[0]), Rect(initial.Fences[1]));
+                        preview.ShowComparison(Rect(initial.Fences[categories[0]]), Rect(initial.Fences[categories[1]]));
                     }
                     if (visual)
                     {
@@ -342,11 +346,11 @@ internal static class DesktopDragSelfTest
                 }
                 if (visual && initial.Count > 0)
                 {
-                    if (matchCategories && initial.Count == 2)
+                    if (categories.Length == 2)
                     {
                         SharedState final = ReadState();
                         PixelRect Rect(SharedFence f) => new(f.Left, f.Top, f.Right, f.Bottom);
-                        preview?.ShowComparison(Rect(final.Fences[0]), Rect(final.Fences[1]));
+                        preview?.ShowComparison(Rect(final.Fences[categories[0]]), Rect(final.Fences[categories[1]]));
                     }
                     File.WriteAllText(Path.Combine(folder, "desktop-final-ready.txt"), "Inspect the ordinary desktop compositor after all drops; no PrintWindow was used.");
                     for (int wait = 0; wait < 480 && !File.Exists(Path.Combine(folder, "desktop-final-pass.txt")); wait++) { CheckCancellation(); await Task.Delay(250); }

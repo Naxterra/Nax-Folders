@@ -24,11 +24,15 @@ internal static class WindowsIdleTime
         return true;
     }
 
+    private const uint FutureTolerance = 60_000;
+
     internal static TimeSpan Since(uint uptime, uint lastInput)
     {
         uint elapsed = unchecked(uptime - lastInput);
-        // Windows can report an input timestamp slightly ahead of the current tick (for example SendInput).
-        // Treat that as activity, while ordinary 32-bit uptime rollover still produces the correct small delta.
-        return TimeSpan.FromMilliseconds(elapsed > int.MaxValue ? 0 : elapsed);
+        // Windows can report an input timestamp slightly ahead of the current tick (for example SendInput). Only a
+        // timestamp up to a minute ahead counts as activity, so weeks without input still keep the content hidden, and
+        // ordinary 32-bit uptime rollover still produces the correct delta.
+        uint ahead = unchecked(lastInput - uptime);
+        return TimeSpan.FromMilliseconds(ahead != 0 && ahead <= FutureTolerance ? 0 : elapsed);
     }
 }

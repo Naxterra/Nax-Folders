@@ -33,6 +33,10 @@ internal sealed class DesktopController
     internal double DiagnosticMaxReadMs { get; private set; }
     internal double DiagnosticMaxMoveMs { get; private set; }
     internal string DiagnosticReadTrace => _icons.ReadTrace;
+    /// <summary>The published positions of the Apps and Games fences, for the self-test that compares their layout.</summary>
+    internal IReadOnlyList<int> DiagnosticCategoryIndexes => _published.Select((id, index) => (id, index))
+        .Where(entry => _layout.Fences.FirstOrDefault(fence => fence.Id == entry.id)?.AutoCategory is ItemCategory.Apps or ItemCategory.Games)
+        .Select(entry => entry.index).ToList();
     private readonly UndoHistory _history = new();
     private readonly ShellWorker _worker = new();
     private readonly DesktopIcons _icons = new();
@@ -855,6 +859,8 @@ internal sealed class DesktopController
                 changed = false;
             }
             int before = _layout.Fences.Sum(fence => fence.Tabs.Sum(tab => tab.Items.Count));
+            // Items known before this reading are not new, including renamed files, whose history moved to the new name.
+            var knownBefore = new HashSet<string>(_layout.KnownItems.Keys, StringComparer.OrdinalIgnoreCase);
             if (_layout.Settings.AutoCategorizeAppsAndGames)
             {
                 var fresh = snapshot.Items.Where(item => !_layout.KnownItems.ContainsKey(item.Id)).ToList();
@@ -880,13 +886,12 @@ internal sealed class DesktopController
             if (_matchCategoryLayoutsPending)
             {
                 _matchCategoryLayoutsPending = false;
-                changed |= ApplyMatchingCategoryLayout(snapshot, savePrevious: true);
+                changed |= ApplyMatchingCategoryLayout(snapshot, null);
             }
-            else if (MatchingCategoryIds(grid) is { Count: > 1 } matched && _layout.Fences.Where(f => matched.Contains(f.Id)).Any(f =>
-                FenceViewport.Create(grid, ToPixels(Current.Fences[f.Id]), ItemsTab(f).Items.Count(present.Contains), 0).CanScroll))
+            else if (MatchingCategoryIds(grid) is { Count: > 1 })
             {
-                // Adding an item to a matched pair grows the common layout instead of changing only one category.
-                changed |= ApplyMatchingCategoryLayout(snapshot, savePrevious: false);
+                // A new item that overflows a matched pair adds rows to both, instead of making only one category scroll.
+                changed |= ApplyMatchingCategoryLayout(snapshot, knownBefore);
             }
 
             var targets = new Dictionary<string, (int X, int Y)>(StringComparer.OrdinalIgnoreCase);
@@ -1273,25 +1278,45 @@ internal sealed class DesktopController
     {
         if (!HasCategoryPair) return;
         if (_snapshot is not { } snapshot) { _matchCategoryLayoutsPending = true; return; }
-        if (ApplyMatchingCategoryLayout(snapshot, savePrevious: true))
+        if (ApplyMatchingCategoryLayout(snapshot, null))
         {
             _dragGeneration++;
             EnsureFencePlacements(); ScheduleSave(); Publish(); Restart(_syncTimer);
         }
     }
 
-    private bool ApplyMatchingCategoryLayout(DesktopSnapshot snapshot, bool savePrevious)
+    /// <summary>
+    /// Gives the Apps and Games fences one layout. Without <paramref name="knownBefore"/> this is the command: it computes
+    /// the layout from the item counts, records an undo state and saves a snapshot first. With it, this is the growth
+    /// after new items: only fences that new items made overflow decide it, the columns stay and rows are added. Like
+    /// sorting new items by rules, that growth records no undo state, so a file that appears does not clear what the
+    /// user can redo. A pair that scrolls is never grown again, so a size the user sets back by hand stays.
+    /// </summary>
+    private bool ApplyMatchingCategoryLayout(DesktopSnapshot snapshot, IReadOnlySet<string>? knownBefore)
     {
         var fences = _layout.Fences.Where(f => f.AutoCategory is ItemCategory.Apps or ItemCategory.Games && Current.Fences.ContainsKey(f.Id)).ToArray();
         if (fences.Length < 2) return false;
         var present = snapshot.Positions.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var rectangles = fences.Select(f => ToPixels(Current.Fences[f.Id])).ToArray();
         var areas = rectangles.Select(WorkAreaPixels).ToArray();
-        var size = CategoryFenceLayout.Create(fences.Select(f => ItemsTab(f).Items.Count(present.Contains)), Grid(snapshot),
-            areas.Min(a => a.Width) / 2, areas.Min(a => a.Height));
+        FenceGrid grid = Grid(snapshot);
+        var counts = fences.Select(f => ItemsTab(f).Items.Count(present.Contains)).ToArray();
+        CategoryFenceLayout size;
+        if (knownBefore is null)
+        {
+            size = CategoryFenceLayout.Create(counts, grid, areas.Min(a => a.Width) / 2, areas.Min(a => a.Height));
+        }
+        else
+        {
+            var overflowing = fences.Select((f, i) => (Count: counts[i], Before: ItemsTab(f).Items.Count(id => present.Contains(id) && knownBefore.Contains(id)), Rect: rectangles[i]))
+                .Where(entry => CategoryFenceLayout.ShouldGrow(grid, entry.Rect, entry.Before, entry.Count)).Select(entry => entry.Count).ToArray();
+            if (overflowing.Length == 0) return false;
+            size = CategoryFenceLayout.Grow(CategoryFenceLayout.ColumnsOf(rectangles[0], grid), CategoryFenceLayout.RowsOf(rectangles[0], grid),
+                overflowing, counts, grid, areas.Min(a => a.Height));
+        }
         var matched = size.Place(rectangles, areas);
         if (matched.SequenceEqual(rectangles)) return false;
-        if (savePrevious)
+        if (knownBefore is null)
         {
             RecordUndo();
             LayoutEditor.SaveSnapshot(_layout, Loc.BeforeMatchingCategories, Current, DateTime.Now);

@@ -7,6 +7,15 @@
 - Matched Apps and Games fences grow only when new items overflow them. They keep the columns the user chose and add only the rows that are needed, and a pair the user keeps small and scrolling is no longer resized.
 - Matching the Apps and Games layout moves fences that sit diagonally to each other only once.
 - OLED protection keeps the desktop hidden during long periods without input instead of showing it again after about 25 days.
+- A file keeps its fence place when a program saves it by deleting the original and renaming a new file to its name.
+- When the layout file cannot be read at start, for example because a scanner holds it, Nax-Folders leaves the desktop as it is, accepts no changes and reads the file again every few seconds until it can.
+- A failed save is tried again after a short wait, and the times when items were last seen are saved at least twice a day.
+- Name patterns with many stars and very large ages in a rule no longer slow down or interrupt the reading of the desktop. The age is limited to a hundred years.
+- The Rules window no longer changes the rules in use after "Sort loose icons" without a save.
+- A layout saved by a newer version is kept as a copy before this version saves over it, and fences or tabs that share an id after a hand edit get their own ids.
+- Redrawing an icon no longer erases a neighbouring icon drawn just before it, and finding an icon's slot no longer scans every icon on the desktop.
+- Nax-Folders waits for a monitor when Windows reports none at start or during a display change, instead of failing or saving an empty monitor setup.
+- Release builds no longer contain local folder paths or separate debug files, and the installer build checks this. The uninstaller's clean-up command no longer writes the profile path into its command line.
 
 ## 0.1.11
 

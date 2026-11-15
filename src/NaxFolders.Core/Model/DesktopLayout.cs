@@ -119,6 +119,9 @@ public sealed class SortRule
     /// <summary>Matches only items last changed at least this many days ago, or 0 to ignore the age.</summary>
     public int OlderThanDays { get; set; }
 
+    /// <summary>The longest age a rule accepts, a hundred years.</summary>
+    public const int MaxOlderThanDays = 36_500;
+
     public Guid TargetFence { get; set; }
     public Guid TargetTab { get; set; }
 }

@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -83,6 +84,15 @@ namespace nax
         struct Slot { std::string Id; int Index; RECT Rect; bool Hidden; };
         std::unordered_map<std::string, std::unique_ptr<ArgbSurface>> icons_;
         std::vector<Slot> slots_;
+        // Item index to its slot, the other slots each slot overlaps, and in which paint each slot was last drawn.
+        std::vector<int> byIndex_;
+        std::vector<std::vector<int>> overlaps_;
+        // A slot with more neighbours than this lies in a stack of icons (overflow icons share one cell on a full
+        // desktop). Its list is not kept and it is not cleared before drawing, which bounds memory and paint work.
+        static constexpr size_t MaxOverlaps = 32;
+        std::vector<BYTE> crowded_;
+        std::vector<unsigned> drawnIn_;
+        unsigned paint_ = 0;
         std::vector<BYTE> visited_;
         std::unique_ptr<ArgbSurface> frame_;
         std::unique_ptr<PresentationSurface> presentation_;
@@ -107,11 +117,54 @@ namespace nax
             RestoreDC(found->second->Dc, saved);
             DeleteObject(region);
         }
+        const Slot* Find(int index, size_t* position = nullptr) const
+        {
+            if (index < 0 || static_cast<size_t>(index) >= byIndex_.size() || byIndex_[index] < 0) return nullptr;
+            // A layout reading that stopped half-way leaves the map older than the slots; such a lookup finds nothing.
+            size_t at = static_cast<size_t>(byIndex_[index]);
+            if (at >= slots_.size() || at >= overlaps_.size() || at >= drawnIn_.size() || slots_[at].Index != index) return nullptr;
+            if (position) *position = at;
+            return &slots_[at];
+        }
+
+        void IndexSlots()
+        {
+            byIndex_.clear();
+            overlaps_.assign(slots_.size(), {});
+            crowded_.assign(slots_.size(), 0);
+            drawnIn_.assign(slots_.size(), 0);
+            for (size_t i = 0; i < slots_.size(); i++)
+            {
+                if (slots_[i].Index < 0) continue;
+                if (byIndex_.size() <= static_cast<size_t>(slots_[i].Index)) byIndex_.resize(static_cast<size_t>(slots_[i].Index) + 1, -1);
+                byIndex_[slots_[i].Index] = static_cast<int>(i);
+            }
+            // Sorted by left edge, each slot only needs to be compared with the slots that start before its right edge.
+            std::vector<int> order(slots_.size());
+            for (size_t i = 0; i < order.size(); i++) order[i] = static_cast<int>(i);
+            std::sort(order.begin(), order.end(), [this](int a, int b) { return slots_[a].Rect.left < slots_[b].Rect.left; });
+            // Every overlap is counted, but at most MaxOverlaps are stored per slot, so memory stays bounded however many
+            // icons share one cell. A slot with more neighbours than that is crowded.
+            std::vector<size_t> counts(slots_.size(), 0);
+            for (size_t i = 0; i < order.size(); i++)
+            {
+                const RECT& a = slots_[order[i]].Rect;
+                for (size_t j = i + 1; j < order.size() && slots_[order[j]].Rect.left < a.right; j++)
+                {
+                    const RECT& b = slots_[order[j]].Rect;
+                    if (b.top >= a.bottom || a.top >= b.bottom) continue;
+                    if (counts[order[i]]++ < MaxOverlaps) overlaps_[order[i]].push_back(order[j]);
+                    if (counts[order[j]]++ < MaxOverlaps) overlaps_[order[j]].push_back(order[i]);
+                }
+            }
+            for (size_t i = 0; i < slots_.size(); i++)
+                if (counts[i] > MaxOverlaps) { crowded_[i] = 1; std::vector<int>().swap(overlaps_[i]); }
+        }
     public:
         int LastFailure = 0;
         bool LastPresentCached = false;
         unsigned long long Revision = 0;
-        void Reset() { icons_.clear(); slots_.clear(); visited_ = {}; frame_.reset(); presentation_.reset(); presentationAreas_.clear(); Revision++; }
+        void Reset() { icons_.clear(); slots_.clear(); IndexSlots(); visited_ = {}; frame_.reset(); presentation_.reset(); presentationAreas_.clear(); Revision++; }
         bool Present(HDC dc)
         {
             LastPresentCached = false;
@@ -197,7 +250,10 @@ namespace nax
                 }
                 for (auto i = icons_.begin(); i != icons_.end();)
                     if (!alive.contains(i->first)) i = icons_.erase(i); else ++i;
+                IndexSlots();
             }
+            // Items drawn in this paint are told apart from those of earlier paints.
+            paint_++;
 
             // Restore a pure icon plane before Explorer paints this frame. Changed items can now be repainted without
             // retaining a previous fence background; unchanged items retain their actual Explorer-rendered pixels.
@@ -215,13 +271,24 @@ namespace nax
 
         void BeforeItem(int index, HDC dc)
         {
-            for (const Slot& slot : slots_)
+            size_t position = 0;
+            const Slot* slot = Find(index, &position);
+            if (!slot) return;
+            drawnIn_[position] = paint_;
+            if (position < crowded_.size() && crowded_[position]) return;
+            // Item drawing starts transparent, so antialiased edges and shadows cannot accumulate alpha. Parts of the
+            // rectangle that a neighbour already drew in this paint (an overlapping icon, a focused icon's long label)
+            // belong to that neighbour and are kept.
+            HRGN area = CreateRectRgnIndirect(&slot->Rect);
+            if (!area) return;
+            for (int other : overlaps_[position])
             {
-                if (slot.Index != index) continue;
-                // Item drawing starts transparent, so antialiased edges and shadows cannot accumulate alpha.
-                FillRect(dc, &slot.Rect, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-                break;
+                if (static_cast<size_t>(other) >= slots_.size() || static_cast<size_t>(other) >= drawnIn_.size() || drawnIn_[other] != paint_) continue;
+                HRGN drawn = CreateRectRgnIndirect(&slots_[other].Rect);
+                if (drawn) { CombineRgn(area, area, drawn, RGN_DIFF); DeleteObject(drawn); }
             }
+            FillRgn(dc, area, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+            DeleteObject(area);
         }
 
         void Capture(HDC dc)
@@ -232,7 +299,7 @@ namespace nax
 
         void CaptureItem(int index, HDC dc)
         {
-            for (const Slot& slot : slots_) if (slot.Index == index && !slot.Hidden) { CopyIcon(slot, dc); break; }
+            if (const Slot* slot = Find(index); slot && !slot->Hidden) CopyIcon(*slot, dc);
         }
 
         void FinishCapture()

@@ -126,14 +126,16 @@ internal sealed class RulesWindow : Window
         // IsCancel closes only modal dialogs; this window is not modal.
         cancel.Click += (_, _) => Close();
         var sort = new Button { Content = Loc.SortLoose };
+        // The layout always gets a copy: this window keeps editing its own list after "Sort loose icons", and those edits,
+        // or Cancel, must not change the rules in use without an undo state and a save.
         ok.Click += (_, _) =>
         {
-            apply(_rules, applyToNew.IsChecked == true);
+            apply(LayoutJson.Clone(_rules), applyToNew.IsChecked == true);
             Close();
         };
         sort.Click += (_, _) =>
         {
-            apply(_rules, applyToNew.IsChecked == true);
+            apply(LayoutJson.Clone(_rules), applyToNew.IsChecked == true);
             sortNow();
         };
 
@@ -211,7 +213,8 @@ internal sealed class RulesWindow : Window
         rule.NamePattern = _pattern.Text.Trim();
         rule.Kind = (ItemKindFilter)Math.Max(0, _kind.SelectedIndex);
         rule.Category = (ItemCategory)Math.Max(0, _category.SelectedIndex);
-        rule.OlderThanDays = int.TryParse(_days.Text.Trim(), out int days) && days > 0 ? days : 0;
+        // At most a hundred years; a longer age matches nothing anyway.
+        rule.OlderThanDays = int.TryParse(_days.Text.Trim(), out int days) && days > 0 ? Math.Min(days, SortRule.MaxOlderThanDays) : 0;
         if (_target.SelectedIndex > 0)
         {
             var target = _targets[_target.SelectedIndex - 1];

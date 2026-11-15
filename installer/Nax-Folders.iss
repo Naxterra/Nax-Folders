@@ -124,9 +124,11 @@ begin
   Folder := Parent + '\shell';
   if not DirExists(Folder) then exit;
   DelTree(Folder, True, True, True);
+  // The command names the folder through %LOCALAPPDATA%, which cmd expands once when it runs. A path written into the
+  // command itself could contain a % that cmd would expand as well.
   if DirExists(Folder) then
     RegWriteStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\RunOnce', '{#RunValueName} cleanup',
-      ExpandConstant('{cmd}') + ' /d /c rd /s /q "' + Folder + '" & rd "' + Parent + '"');
+      ExpandConstant('{cmd}') + ' /d /c rd /s /q "%LOCALAPPDATA%\NaxFolders\shell" & rd "%LOCALAPPDATA%\NaxFolders"');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

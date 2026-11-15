@@ -7,5 +7,12 @@
     <RepositoryType>git</RepositoryType>
     <Deterministic>true</Deterministic>
     <Version>0.1.12</Version>
+    <!-- Compiled files name source and output paths relative to the repository, never the folder of the machine that built
+         them. Release builds embed their debug information, so no separate .pdb file is published. -->
+    <PathMap>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)'))=/_/</PathMap>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+    <DebugType>embedded</DebugType>
   </PropertyGroup>
 </Project>

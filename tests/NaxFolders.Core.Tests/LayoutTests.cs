@@ -393,6 +393,23 @@ internal static class LayoutTests
             LayoutEditor.MoveItemsToTab(layout, ["6"], b.Id, b.Tabs[0].Id, 0);
             Check.That(b.Tabs[0].Order == ItemOrder.Manual, "moving an icon within its own fence kept the sort order");
         }));
+        tests.Add(("LayoutTests.cs", "delete_then_rename_save_keeps_the_files_place", "A program that saves by deleting the original and renaming a new temporary file to its name leaves the file in its fence with its history, while an older file renamed onto a deleted name keeps its own place.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out Fence b);
+            layout.KnownItems["2"] = new DateTime(2026, 1, 1);
+            DesktopNames names = Listed("1", "2", "3", "4", "5");
+            DateTime now = new(2026, 6, 1);
+            names.Created("2.tmp", now);
+            Delete(layout, names, "2", now);
+            Rename(layout, names, "2.tmp", "2", now);
+            Check.Equal("1,2,3", a.Tabs[0].Items, "the saved file lost its fence place");
+            Check.That(layout.KnownItems.ContainsKey("2") && !layout.KnownItems.ContainsKey("2.tmp"), "the saved file lost its history");
+            // Long after the deletion the name is free again, and an existing file renamed onto it keeps its own place.
+            Delete(layout, names, "3", now);
+            Rename(layout, names, "4", "3", now + DesktopNames.BackupWindow + TimeSpan.FromSeconds(1));
+            Check.Equal("1,2", a.Tabs[0].Items, "the deleted file's entry kept its place for another file");
+            Check.Equal("3,5", b.Tabs[0].Items, "the renamed file lost its own place");
+        }));
     }
 
     // These two do what the controller's folder watcher does for each event.

@@ -45,6 +45,7 @@ public static class LayoutJson
             rule.Name ??= "";
             rule.Extensions ??= "";
             rule.NamePattern ??= "";
+            rule.OlderThanDays = Math.Clamp(rule.OlderThanDays, 0, SortRule.MaxOlderThanDays);
         }
 
         var arrangements = new Dictionary<string, Arrangement>(StringComparer.Ordinal);
@@ -70,6 +71,16 @@ public static class LayoutJson
 
     private static void NormalizeFences(List<Fence> fences, HashSet<string> seen)
     {
+        // Fence and tab ids must be unique. A copy left by a hand edit gets new ids, so it does not share the other's
+        // placement and rules, and every lookup finds the fence that was meant.
+        var fenceIds = new HashSet<Guid>();
+        var tabIds = new HashSet<Guid>();
+        foreach (Fence fence in fences)
+        {
+            if (!fenceIds.Add(fence.Id)) { fence.Id = Guid.NewGuid(); fenceIds.Add(fence.Id); }
+            foreach (FenceTab tab in fence.Tabs ?? [])
+                if (tab is not null && !tabIds.Add(tab.Id)) { tab.Id = Guid.NewGuid(); tabIds.Add(tab.Id); }
+        }
         foreach (Fence fence in fences)
         {
             fence.Tabs = (fence.Tabs ?? []).Where(tab => tab is not null).ToList();

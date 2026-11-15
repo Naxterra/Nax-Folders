@@ -102,6 +102,43 @@ internal static class StorageTests
             LoadResult result = new LayoutStore(store.FilePath).Load();
             Check.That(result.Status == LoadStatus.RestoredFromBackup && result.Layout.Fences.Count == 1, $"status {result.Status}");
         })));
+        tests.Add(("StorageTests.cs", "unreadable_layout_is_read_once_the_lock_is_released", "A layout file that was locked at start loads normally on a later attempt, and saving is allowed again after that.", () => WithFolder(folder =>
+        {
+            var store = new LayoutStore(Path.Combine(folder, "layout.json"));
+            store.Save(Sample());
+            var later = new LayoutStore(store.FilePath);
+            using (new FileStream(store.FilePath, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                Check.That(later.Load().Status == LoadStatus.Unreadable && later.IsReadOnly, "a locked file was not reported as unreadable");
+            }
+            LoadResult retry = later.Load();
+            Check.That(retry.Status == LoadStatus.Loaded && retry.Layout.Fences.Count == Sample().Fences.Count, $"the retry did not load the layout: {retry.Status}");
+            Check.That(!later.IsReadOnly && later.Save(retry.Layout), "saving stayed refused after the layout was read");
+        })));
+        tests.Add(("StorageTests.cs", "layout_from_a_newer_version_is_kept_before_saving", "A layout file written by a newer version is copied under its own name before this version saves over it, so its extra data survives a downgrade.", () => WithFolder(folder =>
+        {
+            string path = Path.Combine(folder, "layout.json");
+            File.WriteAllText(path, """{ "Version": 7, "FutureSetting": { "Kept": true }, "Fences": [] }""");
+            var store = new LayoutStore(path);
+            LoadResult result = store.Load();
+            Check.That(result.Status == LoadStatus.FromNewerVersion && result.DamagedCopyPath is not null, $"status {result.Status}");
+            Check.That(File.ReadAllText(result.DamagedCopyPath!).Contains("FutureSetting"), "the copy does not hold the newer data");
+            Check.That(Path.GetFileName(result.DamagedCopyPath!).StartsWith("layout.v7-"), "the copy is not named after the newer version");
+            Check.That(store.Save(result.Layout), "the layout could not be saved after the copy was kept");
+            Check.That(File.ReadAllText(result.DamagedCopyPath!).Contains("FutureSetting"), "saving changed the kept copy");
+        })));
+        tests.Add(("StorageTests.cs", "duplicate_fence_and_tab_ids_get_new_ids_on_load", "Two fences or tabs with the same id in a hand-edited file get separate ids, so each keeps its own placement and rules.", () => WithFolder(folder =>
+        {
+            string path = Path.Combine(folder, "layout.json");
+            const string id = "11111111-1111-1111-1111-111111111111", tab = "22222222-2222-2222-2222-222222222222";
+            File.WriteAllText(path, $$"""
+                { "Fences": [ { "Id": "{{id}}", "Tabs": [ { "Id": "{{tab}}", "Items": [ "a" ] } ] },
+                              { "Id": "{{id}}", "Tabs": [ { "Id": "{{tab}}", "Items": [ "b" ] } ] } ] }
+                """);
+            DesktopLayout layout = new LayoutStore(path).Load().Layout;
+            Check.That(layout.Fences.Count == 2 && layout.Fences[0].Id.ToString() == id && layout.Fences[1].Id.ToString() != id, "the duplicate fence kept the first fence's id");
+            Check.That(layout.Fences[1].Tabs[0].Id.ToString() != tab && layout.Fences[1].Tabs[0].Items.SequenceEqual(["b"]), "the duplicate tab kept the first tab's id or lost its items");
+        })));
     }
 
     private static DesktopLayout Sample()

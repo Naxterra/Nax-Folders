@@ -54,5 +54,19 @@ internal static class RuleTests
             var target = SortRules.FindTarget(layout, Check.File("a.pdf"), now);
             Check.That(target?.Tab == fence.Tabs[0], "the second rule places the item in the fence's first items tab");
         }));
+        tests.Add(("RuleTests.cs", "many_star_patterns_and_huge_ages_never_throw_or_stall", "A name pattern with many stars is checked at once without a timeout, a huge age from a hand-edited file matches nothing without an error, and wildcards still match as before.", () =>
+        {
+            string pattern = string.Concat(Enumerable.Repeat("*a", 30)) + "*b";
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            Check.That(!SortRules.WildcardMatch(pattern, new string('a', 200)), "a text without b matched");
+            Check.That(watch.ElapsedMilliseconds < 100, $"the pattern took {watch.ElapsedMilliseconds} ms");
+            Check.That(SortRules.WildcardMatch("Invoice*.PDF", "invoice 2026.pdf") && SortRules.WildcardMatch("a?c*", "ABCdef") && SortRules.WildcardMatch("*", ""), "a wildcard stopped matching");
+            Check.That(!SortRules.WildcardMatch("a?c", "ac") && !SortRules.WildcardMatch("*.txt", "notes.txt.bak"), "a wildcard matched too much");
+            var old = new SortRule { OlderThanDays = int.MaxValue };
+            Check.That(!SortRules.Matches(old, Check.File("a.txt"), now), "a huge age matched a file");
+            var layout = new DesktopLayout { Fences = [new Fence { Tabs = [new FenceTab()] }] };
+            layout.Rules.Add(new SortRule { OlderThanDays = int.MaxValue, TargetFence = layout.Fences[0].Id });
+            Check.That(SortRules.FindTarget(layout, Check.File("a.txt"), now) is null, "a huge age chose a target");
+        }));
     }
 }

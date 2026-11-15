@@ -24,6 +24,7 @@ public sealed class DesktopNames
     private HashSet<string> _present = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<Move> _moves = [];
     private readonly Dictionary<string, DateTime> _fresh = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTime> _deleted = new(StringComparer.OrdinalIgnoreCase);
     private List<Action<HashSet<string>>>? _sinceListing;
     private long _listing;
     private bool _listed;
@@ -45,6 +46,7 @@ public sealed class DesktopNames
         _sinceListing = [];
         _moves.Clear();
         _fresh.Clear();
+        _deleted.Clear();
         return ++_listing;
     }
 
@@ -67,6 +69,7 @@ public sealed class DesktopNames
     {
         Change(present => present.Add(id));
         Prune(now);
+        _deleted.Remove(id);
         _fresh[id] = now;
         foreach (Move move in _moves.Where(move => Same(move.From, id))) move.Refilled = true;
     }
@@ -82,6 +85,9 @@ public sealed class DesktopNames
         Prune(now);
         if (caseOnly) return replacesExisting;
         bool fresh = _fresh.Remove(oldId);
+        // Some programs cannot rename over a file: they delete the original and then rename the new file to its name.
+        // A file that was just created and takes a name deleted a moment ago replaces that file, as a save does.
+        if (_deleted.Remove(newId) && fresh && replacesExisting == false) replacesExisting = true;
         // A backup that is renamed again, an original name that moves on, a rename onto the backup and a file that is not
         // new taking the original name all end the pattern.
         _moves.RemoveAll(move => Same(move.To, oldId) || Same(move.From, oldId) || Same(move.To, newId) || (Same(move.From, newId) && !fresh));
@@ -100,6 +106,7 @@ public sealed class DesktopNames
         Change(present => present.Remove(id));
         Prune(now);
         _fresh.Remove(id);
+        _deleted[id] = now;
         Move? backup = _moves.LastOrDefault(move => Same(move.To, id) && move.Refilled);
         _moves.RemoveAll(move => Same(move.To, id) || Same(move.From, id));
         return backup is null ? null : (id, backup.From);
@@ -114,7 +121,8 @@ public sealed class DesktopNames
     private void Prune(DateTime now)
     {
         _moves.RemoveAll(move => now - move.At > BackupWindow || move.At > now);
-        foreach (string id in _fresh.Where(pair => now - pair.Value > BackupWindow || pair.Value > now).Select(pair => pair.Key).ToList()) _fresh.Remove(id);
+        foreach (var recent in new[] { _fresh, _deleted })
+            foreach (string id in recent.Where(pair => now - pair.Value > BackupWindow || pair.Value > now).Select(pair => pair.Key).ToList()) recent.Remove(id);
     }
 
     private static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);

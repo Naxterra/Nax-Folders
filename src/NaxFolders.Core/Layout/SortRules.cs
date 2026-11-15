@@ -1,4 +1,3 @@
-using System.Text.RegularExpressions;
 using NaxFolders.Core.Model;
 
 namespace NaxFolders.Core.Layout;
@@ -51,7 +50,8 @@ public static class SortRules
         if (rule.OlderThanDays > 0)
         {
             anyCondition = true;
-            if (now - item.Modified < TimeSpan.FromDays(rule.OlderThanDays)) return false;
+            // Compared in days, so a huge number from a hand-edited file cannot overflow a time span.
+            if ((now - item.Modified).TotalDays < rule.OlderThanDays) return false;
         }
 
         return anyCondition;
@@ -64,7 +64,11 @@ public static class SortRules
         {
             if (categoriesOnly && rule.Category == ItemCategory.None) continue;
             if (!layout.Settings.AutoCategorizeAppsAndGames && rule.Category != ItemCategory.None && layout.Fences.Any(fence => fence.Id == rule.TargetFence && fence.AutoCategory == rule.Category)) continue;
-            if (!Matches(rule, item, now)) continue;
+            bool matches;
+            try { matches = Matches(rule, item, now); }
+            catch (Exception ex) when (ex is ArgumentException or OverflowException or InvalidOperationException) { matches = false; }
+            // A rule that cannot be checked is skipped; it must not stop the other rules or the reading of the desktop.
+            if (!matches) continue;
             Fence? fence = layout.Fences.FirstOrDefault(candidate => candidate.Id == rule.TargetFence);
             FenceTab? tab = fence?.Tabs.FirstOrDefault(candidate => candidate.Id == rule.TargetTab && candidate.Kind == TabKind.Items)
                 ?? fence?.Tabs.FirstOrDefault(candidate => candidate.Kind == TabKind.Items);
@@ -73,9 +77,23 @@ public static class SortRules
         return null;
     }
 
+    /// <summary>
+    /// Matches * (any text) and ? (one character), ignoring case. It goes through the text once per star at most, so no
+    /// pattern can make it slow or time out, unlike a regular expression with many stars.
+    /// </summary>
     public static bool WildcardMatch(string pattern, string text)
     {
-        string regex = "^" + Regex.Escape(pattern).Replace(@"\*", ".*").Replace(@"\?", ".") + "$";
-        return Regex.IsMatch(text, regex, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(200));
+        int p = 0, t = 0, star = -1, resume = 0;
+        while (t < text.Length)
+        {
+            if (p < pattern.Length && (pattern[p] == '?' || Same(pattern[p], text[t]))) { p++; t++; }
+            else if (p < pattern.Length && pattern[p] == '*') { star = p++; resume = t; }
+            else if (star >= 0) { p = star + 1; t = ++resume; }
+            else return false;
+        }
+        while (p < pattern.Length && pattern[p] == '*') p++;
+        return p == pattern.Length;
     }
+
+    private static bool Same(char a, char b) => a == b || char.ToUpperInvariant(a) == char.ToUpperInvariant(b);
 }

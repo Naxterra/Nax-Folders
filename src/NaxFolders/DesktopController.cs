@@ -99,6 +99,21 @@ internal sealed class DesktopController
     private bool _syncAgain;
     private bool _matchCategoryLayoutsPending;
     private bool _saveFailedShown;
+    /// <summary>
+    /// The layout file could not be read at start (for example, a scanner held it). Until a retry reads it, nothing on the
+    /// desktop is changed and no edit is accepted, so neither the desktop nor the file can lose the user's arrangement.
+    /// </summary>
+    private bool _layoutUnavailable;
+    /// <summary>
+    /// False until the start has read the layout file. Before that, the layout in memory is an empty placeholder, and
+    /// saving it would replace the user's layout, so nothing is saved and no change is accepted.
+    /// </summary>
+    private bool _layoutLoaded;
+    private int _startAttempts;
+    private readonly DispatcherTimer _reloadTimer;
+    private readonly List<(string OldId, string NewId, bool ReplacesExisting)> _renamesWhileUnavailable = [];
+    private DateTime _lastSaved = DateTime.Now;
+    private int _saveFailures;
     private bool _shuttingDown;
     private bool _attachBlocked;
     private DateTime _lastAttachAttempt;
@@ -113,6 +128,8 @@ internal sealed class DesktopController
         _appearanceTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _appearanceTimer.Tick += (_, _) => UpdatePresentation();
         _saveTimer = Timer(700, Save);
+        _reloadTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+        _reloadTimer.Tick += (_, _) => TryReloadLayout();
         _syncTimer = Timer(150, Sync);
         _displayTimer = Timer(800, OnDisplayChanged);
         _watchdog = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
@@ -146,17 +163,43 @@ internal sealed class DesktopController
 
     public void Start()
     {
+        // Early in a session or while a display driver restarts, Windows can report no monitor at all. Starting then would
+        // fail or record an empty monitor setup, so the start waits for a monitor, for two minutes at most.
+        List<MonitorInfo> monitors = Monitors.Enumerate();
+        if (monitors.Count == 0)
+        {
+            if (_startAttempts++ == 0) Log.Write("No monitor is reported yet; the start waits for one.");
+            if (_startAttempts > 60)
+            {
+                Log.Write("Start failed: no monitor was reported for two minutes.");
+                Application.Current.Shutdown(1);
+                return;
+            }
+            var wait = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+            wait.Tick += (_, _) => { wait.Stop(); Start(); };
+            wait.Start();
+            return;
+        }
         try
         {
             Log.Write($"Start {typeof(DesktopController).Assembly.GetName().Version}.");
             LoadResult load = _store.Load();
             _layout = load.Layout;
+            _layoutLoaded = true;
             Log.Write($"Layout {load.Status}: {_layout.Fences.Count} fences, {_layout.Rules.Count} rules.");
-            _monitors = Monitors.Enumerate();
+            _monitors = monitors;
             EnsureArrangement();
             CreateMessageWindow();
             _tray = new TrayIcon(_messageWindow!.Handle, Loc.AppName);
             ReportLoad(load);
+            if (load.Status == LoadStatus.Unreadable)
+            {
+                _layoutUnavailable = true;
+                _reloadTimer.Start();
+            }
+            // A layout taken from a newer version, a backup or a repair is written back at once, so the next start finds
+            // it as it is now and does not keep another copy or warn again.
+            if (load.Status is LoadStatus.FromNewerVersion or LoadStatus.RestoredFromBackup or LoadStatus.Damaged) ScheduleSave();
 
             _bridge = new ExplorerBridge(_ui, _messageWindow.Handle);
             _bridge.EventReceived += OnShellEvent;
@@ -203,6 +246,10 @@ internal sealed class DesktopController
                 Log.Write($"Layout damaged ({load.Error}); backup loaded, copy at {load.DamagedCopyPath}.");
                 _tray?.ShowBalloon(Loc.ProblemTitle, Loc.LayoutRestored(Path.GetFileName(load.DamagedCopyPath)), warning: true);
                 break;
+            case LoadStatus.FromNewerVersion:
+                Log.Write($"Layout written by a newer version; a copy was kept at {load.DamagedCopyPath}.");
+                _tray?.ShowBalloon(Loc.ProblemTitle, Loc.LayoutFromNewerVersion(Path.GetFileName(load.DamagedCopyPath ?? "")), warning: true);
+                break;
             case LoadStatus.Damaged:
                 Log.Write($"Layout damaged ({load.Error}); copy at {load.DamagedCopyPath}.");
                 _tray?.ShowBalloon(Loc.ProblemTitle, Loc.LayoutDamaged(Path.GetFileName(load.DamagedCopyPath ?? "")), warning: true);
@@ -210,10 +257,36 @@ internal sealed class DesktopController
         }
     }
 
+    /// <summary>Reads the layout file again while it was unreadable, and takes it up once it can be read.</summary>
+    private void TryReloadLayout()
+    {
+        if (!_layoutUnavailable || _shuttingDown) { _reloadTimer.Stop(); return; }
+        LoadResult load;
+        try { load = _store.Load(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Log.Write("Reading the layout again failed: " + ex.Message); return; }
+        if (load.Status == LoadStatus.Unreadable) return;
+        _reloadTimer.Stop();
+        _layoutUnavailable = false;
+        _layout = load.Layout;
+        // Renames during the outage are applied to the layout that could finally be read.
+        bool renamed = _renamesWhileUnavailable.Count > 0;
+        foreach (var (oldId, newId, replacesExisting) in _renamesWhileUnavailable) LayoutEditor.RenameItem(_layout, oldId, newId, replacesExisting);
+        _renamesWhileUnavailable.Clear();
+        Log.Write($"Layout {load.Status} on a later attempt: {_layout.Fences.Count} fences, {_layout.Rules.Count} rules.");
+        if (load.Status != LoadStatus.Loaded && load.Status != LoadStatus.New) ReportLoad(load);
+        _dragGeneration++;
+        EnsureArrangement();
+        EnsureFencePlacements();
+        if (renamed || load.Status != LoadStatus.Loaded) ScheduleSave();
+        Publish();
+        Restart(_syncTimer);
+    }
+
     public void Shutdown()
     {
         if (_shuttingDown) return;
         _shuttingDown = true;
+        _reloadTimer.Stop();
         _watchdog.Stop();
         _periodicSync.Stop();
         _appearanceTimer.Stop();
@@ -236,6 +309,7 @@ internal sealed class DesktopController
     /// <summary>A second start of the app shows hidden icons and opens the settings.</summary>
     public void ShowFromSecondStart()
     {
+        if (!_layoutLoaded) return;
         if (_hiddenAll) ToggleHideAll();
         ShowSettings();
     }
@@ -430,8 +504,11 @@ internal sealed class DesktopController
     private void OnDisplayChanged()
     {
         _nativeSnapshot = null;
-        _monitors = Monitors.Enumerate();
-        if (_monitors.Count == 0) return;
+        // While a display driver restarts, no monitor may be reported. The monitors known so far stay, and the change is
+        // looked at again shortly, so no empty monitor setup is ever taken or saved.
+        List<MonitorInfo> monitors = Monitors.Enumerate();
+        if (monitors.Count == 0) { Restart(_displayTimer); return; }
+        _monitors = monitors;
         EnsureArrangement();
         Publish();
         Restart(_syncTimer);
@@ -502,6 +579,11 @@ internal sealed class DesktopController
 
     private void ApplyRename(string oldId, string newId, bool replacesExisting)
     {
+        if (_layoutUnavailable)
+        {
+            _renamesWhileUnavailable.Add((oldId, newId, replacesExisting));
+            return;
+        }
         LayoutEditor.RenameItem(_layout, oldId, newId, replacesExisting);
         _renames.Add((++_renameCount, oldId, newId, replacesExisting));
         TrimRenames();
@@ -548,6 +630,13 @@ internal sealed class DesktopController
     /// <summary>Records the state for undo, applies a change, then saves, republishes and lines the icons up again.</summary>
     private void Change(Action mutate, bool undoable = true)
     {
+        if (!_layoutLoaded) return;
+        if (_layoutUnavailable)
+        {
+            // The change could not be saved and would be lost when the real layout is read.
+            _tray?.ShowBalloon(Loc.ProblemTitle, Loc.LayoutUnreadable, warning: true);
+            return;
+        }
         _dragGeneration++;
         if (undoable) RecordUndo();
         mutate();
@@ -600,15 +689,35 @@ internal sealed class DesktopController
 
     private void Save()
     {
+        if (!_layoutLoaded) return;
         try
         {
-            if (_store.Save(_layout)) _saveFailedShown = false;
+            if (_store.Save(_layout))
+            {
+                _saveFailedShown = false;
+                _saveFailures = 0;
+                _saveTimer.Interval = TimeSpan.FromMilliseconds(700);
+                _lastSaved = DateTime.Now;
+            }
+            else
+            {
+                Log.Write("Saving the layout was refused, because the layout file could not be read.");
+                if (!_saveFailedShown) _tray?.ShowBalloon(Loc.ProblemTitle, Loc.LayoutUnreadable, warning: true);
+                _saveFailedShown = true;
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             Log.Write("Saving the layout failed: " + ex.Message);
             if (!_saveFailedShown) _tray?.ShowBalloon(Loc.ProblemTitle, Loc.SaveFailed, warning: true);
             _saveFailedShown = true;
+            // A file held for a moment (a scanner, a backup) is tried again soon, waiting longer after each failure.
+            if (!_shuttingDown)
+            {
+                _saveFailures++;
+                _saveTimer.Interval = TimeSpan.FromSeconds(Math.Min(60, 2 << Math.Min(5, _saveFailures - 1)));
+                _saveTimer.Start();
+            }
         }
     }
 
@@ -791,7 +900,7 @@ internal sealed class DesktopController
     /// </summary>
     private async void Sync()
     {
-        if (_shuttingDown || _bridge is not { IsAttached: true }) return;
+        if (_shuttingDown || _layoutUnavailable || _bridge is not { IsAttached: true }) return;
         // During an icon drag nothing is read; the end of the drag starts a reading.
         if (_dragActive) return;
         if (_syncing)
@@ -873,6 +982,9 @@ internal sealed class DesktopController
                 if (created.Count > 0) Publish();
             }
             LayoutEditor.RegisterItems(_layout, snapshot.Items, DateTime.Now);
+            // The last-seen times decide when a missing item is forgotten. They are saved at least twice a day, so after a
+            // crash on an untouched desktop the times on disk are not so old that items still coming back are forgotten.
+            if (DateTime.Now - _lastSaved > TimeSpan.FromHours(12)) ScheduleSave();
             // Items gone from the desktop for a month are forgotten, so the item lists do not grow without limit. Right after
             // a start, a sync client or a network desktop may not have brought every item back yet, so nothing is forgotten
             // during the first hour. Like a rename, forgetting is not a layout change the user made: undo does not bring

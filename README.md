@@ -34,8 +34,10 @@ Item icons, thumbnails, context menus, renaming and drop targets all come from t
 
 ## Data
 
-- Layout: `%LOCALAPPDATA%\NaxFolders\layout.json`, with `layout.json.bak` from the previous save. A damaged file is kept as `layout.damaged-<date>.json`.
-- Log: `%LOCALAPPDATA%\NaxFolders\log.txt`.
+- Layout: `%LOCALAPPDATA%\NaxFolders\layout.json`, with `layout.json.bak` from the previous save. Each save first writes `layout.json.tmp` and then swaps it in.
+- Kept copies: a damaged layout file is kept as `layout.damaged-<date>.json`, and a damaged backup as `layout.backup.damaged-<date>.json`. A layout saved by a newer version is kept as `layout.v<version>-<date>.json` before this version saves over it.
+- Log: `%LOCALAPPDATA%\NaxFolders\log.txt`. When it grows too large, the previous part is kept as `log.old.txt`.
+- Explorer module: Explorer loads copies of `NaxFolders.Shell.dll` from `%LOCALAPPDATA%\NaxFolders\shell\`, so the installed file can be updated while Explorer runs. Uninstalling removes this folder; a copy that Explorer still holds is removed at the next sign-in.
 - Autostart: the value `Nax-Folders` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, set in the settings or by the installer.
 
 ## Building

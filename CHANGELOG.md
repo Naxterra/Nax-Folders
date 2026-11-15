@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.12
+
+- A fence sorted by name, type or date modified keeps that choice after a restart. New, renamed and changed items take their sorted place, icons dropped in from another fence keep the fence sorted, and only rearranging icons inside the fence switches it to manual order. The "Sort by" menu shows the current choice.
+- Files keep their fence place when an editor saves them through a temporary file or a backup copy, and renaming files quickly, renaming them back or swapping two names no longer throws them out of their fences.
+- Matched Apps and Games fences grow only when new items overflow them. They keep the columns the user chose and add only the rows that are needed, and a pair the user keeps small and scrolling is no longer resized.
+- Matching the Apps and Games layout moves fences that sit diagonally to each other only once.
+- OLED protection keeps the desktop hidden during long periods without input instead of showing it again after about 25 days.
+
 ## 0.1.11
 
 - Fixed OLED protection hiding and repeatedly flashing desktop content after sleep on .NET 11. Idle detection now uses the same Windows uptime clock as the last-input timestamp, including counter rollover and slightly future input timestamps.

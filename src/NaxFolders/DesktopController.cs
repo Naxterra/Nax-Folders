@@ -668,6 +668,9 @@ internal sealed class DesktopController
     /// <summary>Snaps a fence rectangle to Explorer's icon grid inside its work area, once the grid is known.</summary>
     private PixelRect SnapToGrid(PixelRect rect) => _snapshot is { } snapshot ? Grid(snapshot).Snap(rect, WorkAreaPixels(rect)) : rect;
 
+    private static Dictionary<string, DesktopItem> ItemsById(DesktopSnapshot snapshot) =>
+        snapshot.Items.DistinctBy(item => item.Id, StringComparer.OrdinalIgnoreCase).ToDictionary(item => item.Id, StringComparer.OrdinalIgnoreCase);
+
     private static FenceTab ItemsTab(Fence fence) =>
         fence.CurrentTab.Kind == TabKind.Items ? fence.CurrentTab : fence.Tabs.FirstOrDefault(tab => tab.Kind == TabKind.Items) ?? fence.CurrentTab;
 
@@ -882,6 +885,9 @@ internal sealed class DesktopController
                 Log.Write($"Forgot {forgotten} items that were not on the desktop for {LayoutEditor.ForgetAfter.TotalDays} days.");
                 changed = true;
             }
+            // A fence sorted by name, type or date stays sorted: new, renamed and changed items take their place, also
+            // after a restart. Like sorting new items by rules, this records no undo state.
+            changed |= LayoutEditor.KeepSortOrders(_layout, ItemsById(snapshot), StringComparer.CurrentCultureIgnoreCase);
             changed |= _layout.Fences.Sum(fence => fence.Tabs.Sum(tab => tab.Items.Count)) != before;
             if (_matchCategoryLayoutsPending)
             {
@@ -1167,9 +1173,8 @@ internal sealed class DesktopController
         {
             sort.Add(name, () => EditFence(fence, current =>
             {
-                var items = (_snapshot?.Items ?? []).ToDictionary(item => item.Id, StringComparer.OrdinalIgnoreCase);
-                LayoutEditor.SortTab(ItemsTab(current), items, order, StringComparer.CurrentCultureIgnoreCase);
-            }));
+                LayoutEditor.SortTab(ItemsTab(current), _snapshot is { } snapshot ? ItemsById(snapshot) : new Dictionary<string, DesktopItem>(), order, StringComparer.CurrentCultureIgnoreCase);
+            }), isChecked: ItemsTab(fence).Order == order);
         }
         menu.AddSeparator();
         menu.Add(placement?.RolledUp == true ? Loc.RollDown : Loc.RollUp, () => ToggleRoll(fence));

@@ -362,6 +362,37 @@ internal static class LayoutTests
             LayoutEditor.SortTab(tab, items.ToDictionary(item => item.Id), ItemOrder.Name, StringComparer.CurrentCultureIgnoreCase);
             Check.Equal($"{items[1].Id},{items[2].Id},{items[0].Id}", tab.Items, "sorted");
         }));
+        tests.Add(("LayoutTests.cs", "sort_order_survives_a_restart_and_sorts_new_items_in", "A fence sorted by name keeps that order after the layout is saved and loaded again, and a new item added at the end takes its sorted place.", () =>
+        {
+            DesktopItem[] items = [Check.File("b.txt"), Check.File("d.txt"), Check.File("a.txt")];
+            var fence = new Fence { Tabs = [new FenceTab { Title = "A", Items = items.Select(item => item.Id).ToList() }] };
+            var layout = new DesktopLayout { Fences = [fence] };
+            LayoutEditor.SortTab(fence.Tabs[0], items.ToDictionary(item => item.Id), ItemOrder.Name, StringComparer.CurrentCultureIgnoreCase);
+            DesktopLayout restarted = LayoutJson.Deserialize(LayoutJson.Serialize(layout));
+            FenceTab tab = restarted.Fences[0].Tabs[0];
+            Check.That(tab.Order == ItemOrder.Name, "the sort choice was not saved");
+            DesktopItem added = Check.File("c.txt");
+            tab.Items.Add(added.Id);
+            var all = items.Append(added).ToDictionary(item => item.Id);
+            Check.That(LayoutEditor.KeepSortOrders(restarted, all, StringComparer.CurrentCultureIgnoreCase), "sorting the new item in reported no change");
+            Check.Equal($"{items[2].Id},{items[0].Id},{added.Id},{items[1].Id}", tab.Items, "the new item did not take its sorted place");
+            Check.That(!LayoutEditor.KeepSortOrders(restarted, all, StringComparer.CurrentCultureIgnoreCase), "an already sorted fence reported a change");
+        }));
+        tests.Add(("LayoutTests.cs", "icons_arriving_in_a_sorted_fence_keep_its_order_but_rearranging_makes_it_manual", "Dropping icons from another fence into a sorted fence, or sorting new apps into it, keeps the sort choice, while rearranging icons inside it switches it to manual order.", () =>
+        {
+            DesktopLayout layout = TwoFences(out Fence a, out Fence b);
+            a.Tabs[0].Order = ItemOrder.Name;
+            LayoutEditor.ApplyMembershipChanges(layout, [new MembershipChange("4", a.Id, a.Tabs[0].Id, 0)]);
+            Check.That(a.Tabs[0].Order == ItemOrder.Name, "an icon dropped in from another fence ended the sort order");
+            LayoutEditor.MoveItemsToTab(layout, ["5"], a.Id, a.Tabs[0].Id, a.Tabs[0].Items.Count);
+            Check.That(a.Tabs[0].Order == ItemOrder.Name, "items sorted in from elsewhere ended the sort order");
+            LayoutEditor.ApplyMembershipChanges(layout, [new MembershipChange("1", a.Id, a.Tabs[0].Id, 3)]);
+            Check.That(a.Tabs[0].Order == ItemOrder.Manual, "rearranging icons inside the fence kept the sort order");
+            b.Tabs[0].Order = ItemOrder.Type;
+            b.Tabs[0].Items.Add("6");
+            LayoutEditor.MoveItemsToTab(layout, ["6"], b.Id, b.Tabs[0].Id, 0);
+            Check.That(b.Tabs[0].Order == ItemOrder.Manual, "moving an icon within its own fence kept the sort order");
+        }));
     }
 
     // These two do what the controller's folder watcher does for each event.

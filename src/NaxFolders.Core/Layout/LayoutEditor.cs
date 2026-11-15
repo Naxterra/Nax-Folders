@@ -39,6 +39,10 @@ public static class LayoutEditor
             .ToList();
         // Resolve every target before changing the layout, so an invalid target cannot partially remove a selection.
         if (groups.Any(group => group.Tab is null || group.Tab.Kind != TabKind.Items)) throw new ArgumentException("The target items tab does not exist.", nameof(changes));
+        // Rearranging icons inside a sorted tab is the user's own order. Icons that arrive from elsewhere keep the
+        // tab's sort order; the caller sorts the tab again.
+        var rearranged = groups.Where(group => group.Changes.Any(change => group.Tab!.Items.Contains(change.ItemId, StringComparer.OrdinalIgnoreCase)))
+            .Select(group => group.Tab!).ToHashSet();
         RemoveFromFences(layout, unique.Select(change => change.ItemId));
         foreach (var group in groups)
         {
@@ -54,7 +58,7 @@ public static class LayoutEditor
                 foreach (Arrangement arrangement in layout.Arrangements.Values) arrangement.Icons.Remove(change.ItemId);
             }
             tab.Items.AddRange(absent);
-            tab.Order = ItemOrder.Manual;
+            if (rearranged.Contains(tab)) tab.Order = ItemOrder.Manual;
         }
     }
 
@@ -69,6 +73,8 @@ public static class LayoutEditor
         if (tab.Kind != TabKind.Items) throw new ArgumentException("Only items tabs hold desktop items.", nameof(tabId));
 
         var moving = new HashSet<string>(itemIds, StringComparer.OrdinalIgnoreCase);
+        // Only rearranging items that are already in the tab makes its order manual; items that arrive keep it sorted.
+        bool rearranged = tab.Items.Any(moving.Contains);
         insertIndex = Math.Clamp(insertIndex, 0, tab.Items.Count);
         // The item the drop marker stood before, which stays put, decides the position after the moving items are removed.
         string? anchor = tab.Items.Skip(insertIndex).FirstOrDefault(id => !moving.Contains(id));
@@ -84,7 +90,7 @@ public static class LayoutEditor
 
         int at = anchor is null ? tab.Items.Count : tab.Items.FindIndex(id => string.Equals(id, anchor, StringComparison.OrdinalIgnoreCase));
         tab.Items.InsertRange(at, itemIds.Distinct(StringComparer.OrdinalIgnoreCase));
-        if (tab.Order != ItemOrder.Manual) tab.Order = ItemOrder.Manual;
+        if (rearranged) tab.Order = ItemOrder.Manual;
     }
 
     /// <summary>Takes items out of their fences and places them as loose icons in the given arrangement.</summary>
@@ -352,9 +358,29 @@ public static class LayoutEditor
         return forget.Count;
     }
 
-    /// <summary>Sorts a tab's items once by the given order. Folders come first, as in Explorer.</summary>
+    /// <summary>
+    /// Sorts every items tab that keeps a sort order again, so new, renamed and changed items take their place, also after
+    /// a restart. Returns whether an order changed.
+    /// </summary>
+    public static bool KeepSortOrders(DesktopLayout layout, IReadOnlyDictionary<string, DesktopItem> items, StringComparer nameComparer)
+    {
+        bool changed = false;
+        foreach (FenceTab tab in layout.Fences.SelectMany(fence => fence.Tabs).Where(tab => tab.Kind == TabKind.Items && tab.Order != ItemOrder.Manual))
+        {
+            List<string> before = tab.Items;
+            SortTab(tab, items, tab.Order, nameComparer);
+            changed |= !before.SequenceEqual(tab.Items, StringComparer.Ordinal);
+        }
+        return changed;
+    }
+
+    /// <summary>
+    /// Sorts a tab's items by the given order and keeps that order, so later items are sorted in too. Folders come first,
+    /// as in Explorer. Rearranging the tab's icons by hand makes its order manual again.
+    /// </summary>
     public static void SortTab(FenceTab tab, IReadOnlyDictionary<string, DesktopItem> items, ItemOrder order, StringComparer nameComparer)
     {
+        tab.Order = order;
         if (order == ItemOrder.Manual) return;
         DesktopItem? Find(string id) => items.TryGetValue(id, out DesktopItem? item) ? item : null;
         IOrderedEnumerable<string> sorted = tab.Items.OrderBy(id => Find(id)?.Kind == ItemKind.Folder ? 0 : 1);

@@ -73,6 +73,10 @@ german.CloseFailed=Nax-Folders konnte nicht beendet werden. Beenden Sie es über
 [Tasks]
 Name: "autostart"; Description: "{cm:StartWithWindows}"
 
+[InstallDelete]
+; Versions up to 0.1.11 shipped separate debug files, which name folders of the build machine. An upgrade removes them.
+Type: files; Name: "{app}\*.pdb"
+
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 

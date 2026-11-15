@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.13
+
+- Upgrading from 0.1.11 or earlier removes the separate debug files those versions installed, which named folders of the machine that built them.
+
 ## 0.1.12
 
 - A fence sorted by name, type or date modified keeps that choice after a restart. New, renamed and changed items take their sorted place, icons dropped in from another fence keep the fence sorted, and only rearranging icons inside the fence switches it to manual order. The "Sort by" menu shows the current choice.

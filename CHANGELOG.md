@@ -14,7 +14,7 @@
 - The Rules window no longer changes the rules in use after "Sort loose icons" without a save.
 - A layout saved by a newer version is kept as a copy before this version saves over it, and fences or tabs that share an id after a hand edit get their own ids.
 - Redrawing an icon no longer erases a neighbouring icon drawn just before it, and finding an icon's slot no longer scans every icon on the desktop.
-- Nax-Folders waits for a monitor when Windows reports none at start or during a display change, instead of failing or saving an empty monitor setup.
+- Nax-Folders waits for a monitor when Windows reports none at start or during a display change, instead of failing or saving an empty monitor setup. A second start during that wait opens the settings once the start has finished.
 - Release builds no longer contain local folder paths or separate debug files, and the installer build checks this. The uninstaller's clean-up command no longer writes the profile path into its command line.
 
 ## 0.1.11

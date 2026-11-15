@@ -84,13 +84,19 @@ namespace nax
         struct Slot { std::string Id; int Index; RECT Rect; bool Hidden; };
         std::unordered_map<std::string, std::unique_ptr<ArgbSurface>> icons_;
         std::vector<Slot> slots_;
-        // Item index to its slot, the other slots each slot overlaps, and in which paint each slot was last drawn.
+        // Item index to its slot, and in which paint each slot was last drawn. Slots with the same rectangle form one
+        // group, because they have the same neighbours. Each group lists the slots that overlap it, its own included.
         std::vector<int> byIndex_;
-        std::vector<std::vector<int>> overlaps_;
-        // A slot with more neighbours than this lies in a stack of icons (overflow icons share one cell on a full
-        // desktop). Its list is not kept and it is not cleared before drawing, which bounds memory and paint work.
+        std::vector<int> groupOf_;
+        std::vector<std::vector<int>> groupNeighbours_;
+        // A group with more neighbours than this lies in a stack of icons (overflow icons and parked icons share one
+        // cell). It keeps no list. Instead the area drawn in this paint by stacked slots and by the slots touching them
+        // is collected in one region, so the first icon of a stack clears the cell and later ones keep what it drew.
         static constexpr size_t MaxOverlaps = 32;
-        std::vector<BYTE> crowded_;
+        std::vector<BYTE> groupCrowded_;
+        std::vector<BYTE> groupTouchesStack_;
+        HRGN stackDrawn_ = nullptr;
+        unsigned stackPaint_ = 0;
         std::vector<unsigned> drawnIn_;
         unsigned paint_ = 0;
         std::vector<BYTE> visited_;
@@ -122,7 +128,8 @@ namespace nax
             if (index < 0 || static_cast<size_t>(index) >= byIndex_.size() || byIndex_[index] < 0) return nullptr;
             // A layout reading that stopped half-way leaves the map older than the slots; such a lookup finds nothing.
             size_t at = static_cast<size_t>(byIndex_[index]);
-            if (at >= slots_.size() || at >= overlaps_.size() || at >= drawnIn_.size() || slots_[at].Index != index) return nullptr;
+            if (at >= slots_.size() || at >= groupOf_.size() || at >= drawnIn_.size() || slots_[at].Index != index) return nullptr;
+            if (groupOf_[at] < 0 || static_cast<size_t>(groupOf_[at]) >= groupNeighbours_.size()) return nullptr;
             if (position) *position = at;
             return &slots_[at];
         }
@@ -130,8 +137,10 @@ namespace nax
         void IndexSlots()
         {
             byIndex_.clear();
-            overlaps_.assign(slots_.size(), {});
-            crowded_.assign(slots_.size(), 0);
+            groupOf_.assign(slots_.size(), -1);
+            groupNeighbours_.clear();
+            groupCrowded_.clear();
+            groupTouchesStack_.clear();
             drawnIn_.assign(slots_.size(), 0);
             for (size_t i = 0; i < slots_.size(); i++)
             {
@@ -139,28 +148,74 @@ namespace nax
                 if (byIndex_.size() <= static_cast<size_t>(slots_[i].Index)) byIndex_.resize(static_cast<size_t>(slots_[i].Index) + 1, -1);
                 byIndex_[slots_[i].Index] = static_cast<int>(i);
             }
-            // Sorted by left edge, each slot only needs to be compared with the slots that start before its right edge.
+            // Sorted by rectangle, slots with the same rectangle lie next to each other and become one group. Icons in a
+            // stack share few distinct rectangles, so the comparisons below grow with the groups and not with the icons.
             std::vector<int> order(slots_.size());
             for (size_t i = 0; i < order.size(); i++) order[i] = static_cast<int>(i);
-            std::sort(order.begin(), order.end(), [this](int a, int b) { return slots_[a].Rect.left < slots_[b].Rect.left; });
-            // Every overlap is counted, but at most MaxOverlaps are stored per slot, so memory stays bounded however many
-            // icons share one cell. A slot with more neighbours than that is crowded.
-            std::vector<size_t> counts(slots_.size(), 0);
+            std::sort(order.begin(), order.end(), [this](int a, int b)
+            {
+                const RECT& x = slots_[a].Rect; const RECT& y = slots_[b].Rect;
+                if (x.left != y.left) return x.left < y.left;
+                if (x.top != y.top) return x.top < y.top;
+                if (x.right != y.right) return x.right < y.right;
+                return x.bottom < y.bottom;
+            });
+            std::vector<size_t> starts, sizes;
             for (size_t i = 0; i < order.size(); i++)
             {
-                const RECT& a = slots_[order[i]].Rect;
-                for (size_t j = i + 1; j < order.size() && slots_[order[j]].Rect.left < a.right; j++)
-                {
-                    const RECT& b = slots_[order[j]].Rect;
-                    if (b.top >= a.bottom || a.top >= b.bottom) continue;
-                    if (counts[order[i]]++ < MaxOverlaps) overlaps_[order[i]].push_back(order[j]);
-                    if (counts[order[j]]++ < MaxOverlaps) overlaps_[order[j]].push_back(order[i]);
-                }
+                if (i == 0 || !EqualRect(&slots_[order[i]].Rect, &slots_[order[i - 1]].Rect)) { starts.push_back(i); sizes.push_back(0); }
+                groupOf_[order[i]] = static_cast<int>(starts.size() - 1);
+                sizes.back()++;
             }
-            for (size_t i = 0; i < slots_.size(); i++)
-                if (counts[i] > MaxOverlaps) { crowded_[i] = 1; std::vector<int>().swap(overlaps_[i]); }
+            size_t groups = starts.size();
+            // Groups are ordered by left edge, so each group only needs to be compared with those starting before its right edge.
+            auto sweep = [&](auto visit)
+            {
+                for (size_t a = 0; a < groups; a++)
+                {
+                    const RECT& first = slots_[order[starts[a]]].Rect;
+                    for (size_t b = a + 1; b < groups; b++)
+                    {
+                        const RECT& second = slots_[order[starts[b]]].Rect;
+                        if (second.left >= first.right) break;
+                        if (second.top >= first.bottom || first.top >= second.bottom) continue;
+                        visit(a, b);
+                    }
+                }
+            };
+            std::vector<size_t> counts(groups);
+            for (size_t g = 0; g < groups; g++) counts[g] = sizes[g] - 1;
+            sweep([&](size_t a, size_t b) { counts[a] += sizes[b]; counts[b] += sizes[a]; });
+            groupNeighbours_.resize(groups);
+            groupCrowded_.assign(groups, 0);
+            groupTouchesStack_.assign(groups, 0);
+            for (size_t g = 0; g < groups; g++)
+            {
+                if (counts[g] > MaxOverlaps) { groupCrowded_[g] = 1; continue; }
+                for (size_t k = 0; k < sizes[g]; k++) groupNeighbours_[g].push_back(order[starts[g] + k]);
+            }
+            // Only groups that are not crowded keep lists, and those hold at most MaxOverlaps neighbours besides the slot itself.
+            auto link = [&](size_t to, size_t from)
+            {
+                if (groupCrowded_[from]) groupTouchesStack_[to] = 1;
+                if (groupCrowded_[to]) return;
+                for (size_t k = 0; k < sizes[from]; k++) groupNeighbours_[to].push_back(order[starts[from] + k]);
+            };
+            sweep([&](size_t a, size_t b) { link(a, b); link(b, a); });
+        }
+
+        void AddToStackArea(const RECT& rect)
+        {
+            if (!stackDrawn_ && !(stackDrawn_ = CreateRectRgn(0, 0, 0, 0))) return;
+            if (stackPaint_ != paint_) { SetRectRgn(stackDrawn_, 0, 0, 0, 0); stackPaint_ = paint_; }
+            HRGN drawn = CreateRectRgnIndirect(&rect);
+            if (drawn) { CombineRgn(stackDrawn_, stackDrawn_, drawn, RGN_OR); DeleteObject(drawn); }
         }
     public:
+        IconSurface() = default;
+        ~IconSurface() { if (stackDrawn_) DeleteObject(stackDrawn_); }
+        IconSurface(const IconSurface&) = delete;
+        IconSurface& operator=(const IconSurface&) = delete;
         int LastFailure = 0;
         bool LastPresentCached = false;
         unsigned long long Revision = 0;
@@ -275,20 +330,42 @@ namespace nax
             const Slot* slot = Find(index, &position);
             if (!slot) return;
             drawnIn_[position] = paint_;
-            if (position < crowded_.size() && crowded_[position]) return;
+            size_t group = static_cast<size_t>(groupOf_[position]);
+            bool crowded = group < groupCrowded_.size() && groupCrowded_[group];
+            bool touchesStack = group < groupTouchesStack_.size() && groupTouchesStack_[group];
             // Item drawing starts transparent, so antialiased edges and shadows cannot accumulate alpha. Parts of the
             // rectangle that a neighbour already drew in this paint (an overlapping icon, a focused icon's long label)
             // belong to that neighbour and are kept.
             HRGN area = CreateRectRgnIndirect(&slot->Rect);
             if (!area) return;
-            for (int other : overlaps_[position])
+            if (crowded)
             {
-                if (static_cast<size_t>(other) >= slots_.size() || static_cast<size_t>(other) >= drawnIn_.size() || drawnIn_[other] != paint_) continue;
+                if (stackDrawn_ && stackPaint_ == paint_) CombineRgn(area, area, stackDrawn_, RGN_DIFF);
+            }
+            else for (int other : groupNeighbours_[group])
+            {
+                if (static_cast<size_t>(other) == position || static_cast<size_t>(other) >= slots_.size()
+                    || static_cast<size_t>(other) >= drawnIn_.size() || drawnIn_[other] != paint_) continue;
                 HRGN drawn = CreateRectRgnIndirect(&slots_[other].Rect);
                 if (drawn) { CombineRgn(area, area, drawn, RGN_DIFF); DeleteObject(drawn); }
             }
             FillRgn(dc, area, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
             DeleteObject(area);
+            if (crowded || touchesStack) AddToStackArea(slot->Rect);
+        }
+
+        // For tests: whether an item lies in a stack, and how many neighbours its slot keeps in a list.
+        bool InStack(int index) const
+        {
+            size_t position = 0;
+            return Find(index, &position) && groupCrowded_[static_cast<size_t>(groupOf_[position])];
+        }
+        size_t ListedNeighbours(int index) const
+        {
+            size_t position = 0;
+            if (!Find(index, &position)) return 0;
+            const auto& list = groupNeighbours_[static_cast<size_t>(groupOf_[position])];
+            return list.empty() ? 0 : list.size() - 1;
         }
 
         void Capture(HDC dc)

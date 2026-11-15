@@ -109,6 +109,7 @@ internal sealed class DesktopController
     /// saving it would replace the user's layout, so nothing is saved and no change is accepted.
     /// </summary>
     private bool _layoutLoaded;
+    private bool _showWhenLoaded;
     private int _startAttempts;
     private readonly DispatcherTimer _reloadTimer;
     private readonly List<(string OldId, string NewId, bool ReplacesExisting)> _renamesWhileUnavailable = [];
@@ -218,6 +219,7 @@ internal sealed class DesktopController
             _periodicSync.Start();
             _appearanceTimer.Start();
             if (load.Status == LoadStatus.New) _tray.ShowBalloon(Loc.WelcomeTitle, Loc.WelcomeText);
+            if (_showWhenLoaded) { _showWhenLoaded = false; ShowFromSecondStart(); }
         }
         catch (Exception ex)
         {
@@ -309,7 +311,13 @@ internal sealed class DesktopController
     /// <summary>A second start of the app shows hidden icons and opens the settings.</summary>
     public void ShowFromSecondStart()
     {
-        if (!_layoutLoaded) return;
+        // While the start still waits for a monitor, the request is kept and carried out once the layout is loaded.
+        if (!_layoutLoaded)
+        {
+            if (!_showWhenLoaded) Log.Write("A second start arrived before the layout was loaded; it is carried out after the start.");
+            _showWhenLoaded = true;
+            return;
+        }
         if (_hiddenAll) ToggleHideAll();
         ShowSettings();
     }

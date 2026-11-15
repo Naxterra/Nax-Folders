@@ -796,26 +796,49 @@ namespace
         Stage(source.Image.Dc, CDDS_POSTPAINT);
         g_backdrop.Reset();
     }
-    void StackedIconsAreNotClearedAndStayCheap()
+    void StackedIconsAreClearedOnceAndKeepNoLists()
     {
-        Reset(); ExtraItems extra(80);
+        Reset(); ExtraItems extra(81);
         RECT first = ItemRect(0);
-        // Overflow icons on a full desktop share one cell. Each of these 81 icons overlaps all the others.
+        // Overflow icons on a full desktop share one cell. Each of these 81 icons overlaps all the others, and item 81
+        // overlaps the right half of the stack.
         POINT cell = {first.left, first.top};
         for (int i = 1; i <= 80; i++) SendMessageW(g_list, LVM_SETITEMPOSITION32, i, reinterpret_cast<LPARAM>(&cell));
+        POINT beside = {first.left + (first.right - first.left) / 2, first.top};
+        SendMessageW(g_list, LVM_SETITEMPOSITION32, 81, reinterpret_cast<LPARAM>(&beside));
         g_icons.Reset(); g_itemLayoutReusable = false;
-        Surface source; first = ItemRect(0);
+        Surface source; first = ItemRect(0); RECT side = ItemRect(81);
+        Require(side.left < first.right && side.left > first.left, "the side icon does not overlap half of the stack");
         Require(g_backdrop.Update(g_list, g_defView, g_instance, 1, [](ArgbSurface& image) { PaintFences(image.Dc); }), "backdrop failed");
         Frame(source);
+        for (int i = 0; i <= 81; i++)
+        {
+            Require(g_icons.InStack(i), "an icon in the stack was not recognised as stacked");
+            Require(g_icons.ListedNeighbours(i) == 0, "a stacked icon kept a neighbour list");
+        }
         Stage(source.Image.Dc, CDDS_PREPAINT);
         Require(g_capturing && !g_buffering, "the ordinary Explorer paint path was not exercised");
         GdiFlush();
-        int x = first.left + 6, y = first.top + 6;
-        source.Image.Pixels[y * 600 + x] = Marker;
-        for (int i = 0; i <= 80; i++) { Stage(source.Image.Dc, CDDS_ITEMPREPAINT, i); Stage(source.Image.Dc, CDDS_ITEMPOSTPAINT, i); }
+        int staleX = first.left + 2, staleY = first.top + 5;
+        source.Image.Pixels[staleY * 600 + staleX] = Marker; // an old pixel of the stack, such as a former selection
+        // The side icon is drawn first and paints into the part it shares with the stack.
+        Stage(source.Image.Dc, CDDS_ITEMPREPAINT, 81);
+        GdiFlush();
+        int sideX = side.left + 2, sideY = side.top + 5;
+        source.Image.Pixels[sideY * 600 + sideX] = 0xFF30A050;
+        Stage(source.Image.Dc, CDDS_ITEMPOSTPAINT, 81);
+        // The first icon of the stack clears the cell except what the side icon drew, then draws itself.
+        Stage(source.Image.Dc, CDDS_ITEMPREPAINT, 0);
+        GdiFlush();
+        Require(source.At(staleX, staleY) == 0, "the first icon of a stack left old pixels in its cell");
+        Require(source.At(sideX, sideY) == 0xFF30A050, "the first icon of a stack erased a neighbour drawn before it");
+        int ownX = first.left + 4, ownY = first.top + 8;
+        source.Image.Pixels[ownY * 600 + ownX] = 0xFF804020;
+        Stage(source.Image.Dc, CDDS_ITEMPOSTPAINT, 0);
+        for (int i = 1; i <= 80; i++) { Stage(source.Image.Dc, CDDS_ITEMPREPAINT, i); Stage(source.Image.Dc, CDDS_ITEMPOSTPAINT, i); }
         Stage(source.Image.Dc, CDDS_POSTPAINT);
-        // Icons in such a stack are drawn over each other as before; none of them clears the others.
-        Require(source.At(x, y) == Marker, "an icon in a stack cleared the pixels of the icons below it");
+        Require(source.At(ownX, ownY) == 0xFF804020, "a later icon of the stack cleared the pixels of the icons below it");
+        Require(source.At(sideX, sideY) == 0xFF30A050, "a later icon of the stack erased the neighbour");
         g_backdrop.Reset();
     }
     void PreviewWaitsForCompletedPaint()
@@ -1193,7 +1216,7 @@ int main()
     run("ordinary_item_refresh_replaces_old_glyph_and_label", "Twelve changes on the ordinary Explorer paint path remove previous pixels without full-desktop uploads, and OLED wake retains only the final glyph.", ObservedItemReplacesOldPixels);
     run("ordinary_clipped_refresh_preserves_gaps_and_neighbors", "A disjoint item repaint removes stale glyph pixels while preserving the region gap and unpainted neighboring cells.", ObservedClippedItemPreservesNeighbors);
     run("ordinary_item_refresh_keeps_an_overlapping_neighbour", "An icon drawn after an overlapping neighbour in the same paint clears only its own part and keeps the neighbour's pixels.", ObservedItemKeepsOverlappingNeighbour);
-    run("stacked_icons_keep_their_pixels_and_bounded_neighbour_lists", "Eighty-one icons stacked on one cell are drawn without clearing each other, because a slot with more than 32 neighbours keeps no neighbour list.", StackedIconsAreNotClearedAndStayCheap);
+    run("stacked_icons_clear_old_pixels_once_and_keep_no_neighbour_lists", "In a stack of 81 icons with an overlapping neighbour, the first stacked icon clears old pixels but keeps the neighbour, later stacked icons keep what was drawn, and no stacked icon keeps a neighbour list.", StackedIconsAreClearedOnceAndKeepNoLists);
     run("preview_remains_until_replacement_paint_completes", "Drop and cancellation keep the preview through paint preparation, retire it exactly once after completion, and bound paint-failure recovery.", PreviewWaitsForCompletedPaint);
     run("layered_preview_motion_does_not_invalidate_desktop", "120 position-only moves reach exact pixels without desktop invalidation or bitmap uploads.", PreviewMotionDoesNotRepaintDesktop);
     run("unchanged_publications_do_not_change_presentation", "Sequence/controller metadata and unused entries preserve presentation; geometry, opacity and ownership changes are detected.", PublicationIdentityDoesNotChangePresentation);

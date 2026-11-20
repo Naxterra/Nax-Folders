@@ -584,6 +584,7 @@ namespace
     void PaintTransitionFrame()
     {
         if (g_paintBatchDepth) return;
+        ShellCall call;
         KillTimer(g_list, FlushFrameTimer); g_framePosted = false;
         g_forceFrame = true;
         // InvalidateRect alone can validate an owner-data list without drawing any item. Mark the entire range
@@ -591,7 +592,9 @@ namespace
         int count = static_cast<int>(SendMessageW(g_list, LVM_GETITEMCOUNT, 0, 0));
         if (count > 0) SendMessageW(g_list, LVM_REDRAWITEMS, 0, count - 1);
         InvalidateRect(g_list, nullptr, FALSE);
-        UpdateWindow(g_list);
+        // The layered Explorer view owns the composed target. Updating its list alone can produce no custom-draw
+        // completion and leave the preview waiting until its timeout. Repaint the owner and its children together.
+        RedrawWindow(g_defView, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
 
     void SetHoverFence(int next)
@@ -672,7 +675,10 @@ namespace
 
     bool ObserveIconPaints()
     {
-        return g_backdrop.Ready() && !g_clearOnly && !g_needsWakePaint && g_state.PresentationOpacity == 255 && !AnyHiding();
+        // A refresh/reposition can leave pixels at obsolete desktop cells. Observing item paints alone cannot erase
+        // those pixels; finish the requested composition with the updated layout before using the read-only path.
+        return g_backdrop.Ready() && g_itemLayoutReusable && !g_forceFrame && !g_clearOnly && !g_needsWakePaint &&
+            g_state.PresentationOpacity == 255 && !AnyHiding();
     }
 
     int HeaderAt(POINT point)
@@ -870,7 +876,7 @@ namespace
                         return result | CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
                     }
                     bool samePaint = g_currentPaintSerial && g_currentPaintSerial == g_composedPaintSerial;
-                    if (g_layered && g_currentListMessage == WM_PAINT && !g_needsWakePaint &&
+                    if (g_layered && g_currentListMessage == WM_PAINT && g_itemLayoutReusable && !g_needsWakePaint &&
                         (samePaint || (!g_forceFrame && g_lastFrame && Ticks() - g_lastFrame < Frequency() / 60)))
                     {
                         LONGLONG replay = Ticks();
@@ -1472,7 +1478,10 @@ namespace
         if (g_previewRetiring)
         {
             ShowGhost(commit ? g_dragRect : g_dragOriginal);
-            SetTimer(g_list, PreviewRetireTimer, 250, nullptr);
+            // Explorer can keep redraw disabled for its asynchronous position transaction after the COM call returns.
+            // The completed paint still retires this preview immediately. Give that normal shell work time to finish
+            // before the failure fallback removes it; the old 250 ms limit exposed an empty target just before it drew.
+            SetTimer(g_list, PreviewRetireTimer, 1000, nullptr);
         }
         else g_dragIcons.reset();
         if (!commit || EqualRect(&g_dragRect, &g_dragOriginal))
@@ -1726,7 +1735,9 @@ namespace
         {
             if (!g_framePosted) return 1;
             g_framePosted = false; KillTimer(hwnd, FlushFrameTimer); g_forceFrame = true;
-            InvalidateRect(hwnd, nullptr, FALSE); return 1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            if (g_previewRetiring) PaintTransitionFrame();
+            return 1;
         }
         if (message == snapshot) return wParam == g_state.ControllerProcessId && SendPositionsSnapshot(static_cast<int>(lParam)) ? 1 : 0;
         if (message == paintBatch)
@@ -2017,6 +2028,21 @@ namespace
             if (lParam != -1 && RequestFenceMenu(client)) return 0;
             break;
         }
+        case WM_SETREDRAW:
+        {
+            // Explorer suppresses redraw during Refresh, then can resume internally without sending WM_SETREDRAW(TRUE).
+            // Its moves bypass LVM_SETITEMPOSITION. Debounce recovery from either edge of the external transaction;
+            // our own guarded shell reads and paints must not invalidate themselves or schedule another reading.
+            bool refreshed = !g_renderBusy && !g_shellCallDepth && !g_paintBatchDepth;
+            if (refreshed) { g_itemLayoutReusable = false; g_itemKeys.clear(); }
+            LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+            if (refreshed)
+            {
+                SetTimer(hwnd, PositionsTimer, 300, nullptr);
+                QueueFrame();
+            }
+            return result;
+        }
         case LVM_SETITEMPOSITION:
         case LVM_SETITEMPOSITION32:
         {
@@ -2042,7 +2068,9 @@ namespace
             if (wParam == FlushFrameTimer)
             {
                 KillTimer(hwnd, FlushFrameTimer); g_framePosted = false; g_forceFrame = true;
-                InvalidateRect(hwnd, nullptr, FALSE); return 0;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                if (g_previewRetiring) PaintTransitionFrame();
+                return 0;
             }
             if (wParam == FrameTimer)
             {

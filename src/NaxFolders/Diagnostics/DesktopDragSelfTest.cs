@@ -37,7 +37,7 @@ internal static class DesktopDragSelfTest
             PreviewRetireBlockedFlags = Values[18].X, PreviewRetireAttempts = Values[18].Y };
     }
 
-    public static int Run(string folder, bool visual, bool scroll = false, bool exitWhileScrolled = false, bool cornersOnly = false, bool contextMenu = false, bool contextOnly = false, bool matchCategories = false)
+    public static int Run(string folder, bool visual, bool scroll = false, bool exitWhileScrolled = false, bool cornersOnly = false, bool contextMenu = false, bool contextOnly = false, bool matchCategories = false, bool refresh = false)
     {
         if (Directory.Exists(folder)) return 2;
         Directory.CreateDirectory(folder);
@@ -62,6 +62,7 @@ internal static class DesktopDragSelfTest
             var results = new List<object>();
             var lines = new List<string>();
             int menuRequests = 0;
+            int positionNotices = 0;
             IntPtr list = ExplorerWindows.FindIconList();
             uint command = Win32.RegisterWindowMessage(ShellProtocol.DiagnosticDragMessage);
             RedrawSelfTest.DesktopPreview? preview = null;
@@ -73,6 +74,7 @@ internal static class DesktopDragSelfTest
             {
                 if (e.Kind == ShellEventKind.DragProfile && points.Count >= 19) pending?.TrySetResult(new Profile(e, points));
                 if (e.Kind == ShellEventKind.HeaderMenu) menuRequests++;
+                if (e.Kind == ShellEventKind.PositionsChanged) positionNotices++;
             };
             void Send(int operation, int index = 0, int x = 0, int y = 0)
             {
@@ -285,7 +287,7 @@ internal static class DesktopDragSelfTest
                     preview = new RedrawSelfTest.DesktopPreview(list, new PixelRect(monitor.WorkLeft - origin.X,
                         monitor.WorkTop - origin.Y, monitor.WorkLeft + monitor.WorkWidth - origin.X,
                         monitor.WorkTop + monitor.WorkHeight - origin.Y));
-                    if (categories.Length == 2)
+                    if (categories.Length == 2 && !refresh)
                     {
                         PixelRect Rect(SharedFence f) => new(f.Left, f.Top, f.Right, f.Bottom);
                         preview.ShowComparison(Rect(initial.Fences[categories[0]]), Rect(initial.Fences[categories[1]]));
@@ -297,7 +299,40 @@ internal static class DesktopDragSelfTest
                         if (!File.Exists(Path.Combine(folder, "live-start.txt"))) throw new InvalidOperationException("The live compositor observer was not started.");
                     }
                 }
-                for (int index = 0; index < initial.Count && !cornersOnly && !contextOnly; index++)
+                if (refresh)
+                {
+                    for (int cycle = 0; cycle < 3; cycle++)
+                    {
+                        CheckCancellation();
+                        SharedState before = ReadState();
+                        int noticesBefore = positionNotices;
+                        var refreshWatch = Stopwatch.StartNew();
+                        await worker.Run(() => { icons.Refresh(); return true; });
+                        for (int wait = 0; wait < 100 && positionNotices <= noticesBefore; wait++) await Task.Delay(100);
+                        File.AppendAllText(Path.Combine(folder, "refresh-timing.txt"), $"cycle={cycle}; elapsed={refreshWatch.ElapsedMilliseconds}; notices={positionNotices - noticesBefore}{Environment.NewLine}");
+                        await Task.Delay(350); await WaitReady();
+                        if (positionNotices <= noticesBefore) throw new InvalidOperationException("Explorer refresh did not notify viewport recovery.");
+                        await CheckViewport($"desktop refresh {cycle}");
+                        await Task.Delay(1500); await WaitReady();
+                        await CheckViewport($"desktop refresh {cycle} settled");
+                        SharedState after = ReadState();
+                        for (int i = 0; i < before.Count; i++)
+                        {
+                            SharedFence a = before.Fences[i], b = after.Fences[i];
+                            if ((a.Left, a.Top, a.Right, a.Bottom, a.ScrollRow, a.Columns, a.VisibleRows) !=
+                                (b.Left, b.Top, b.Right, b.Bottom, b.ScrollRow, b.Columns, b.VisibleRows))
+                                throw new InvalidOperationException($"Refresh {cycle} changed fence {i}'s saved geometry or scroll row.");
+                        }
+                    }
+                    Profile settled = await ReadProfile();
+                    await Task.Delay(5000); await WaitReady();
+                    Profile tail = await ReadProfile();
+                    if (tail.Values[15].Y != settled.Values[15].Y || tail.Values[16].X != settled.Values[16].X)
+                        throw new InvalidOperationException("Refresh recovery kept repainting after the viewport settled.");
+                    await CheckViewport("desktop refresh idle tail");
+                    lines.Add("DesktopDragSelfTest::refresh_recovery | Three real Explorer refreshes preserve every visible/parked icon, fence geometry and scroll row. | PASS");
+                }
+                for (int index = 0; index < initial.Count && !cornersOnly && !contextOnly && !refresh; index++)
                 {
                     SharedFence fence = initial.Fences[index];
                     if (fence.RolledUp != 0) continue;
@@ -308,7 +343,7 @@ internal static class DesktopDragSelfTest
                     await Move(index, name + " return", -dx, 0);
                 }
                 // Exercise actual work-area corners, then verify that a second sync keeps their exact edges.
-                if (initial.Count > 0 && !contextOnly)
+                if (initial.Count > 0 && !contextOnly && !refresh)
                 {
                     var origin = new Win32.POINT(); Win32.ClientToScreen(list, ref origin);
                     var monitor = Monitors.Enumerate().First(m => m.Primary);
@@ -346,7 +381,7 @@ internal static class DesktopDragSelfTest
                 }
                 if (visual && initial.Count > 0)
                 {
-                    if (categories.Length == 2)
+                    if (categories.Length == 2 && !refresh)
                     {
                         SharedState final = ReadState();
                         PixelRect Rect(SharedFence f) => new(f.Left, f.Top, f.Right, f.Bottom);

@@ -37,6 +37,13 @@ internal sealed class DesktopIcons
 
     internal DesktopSnapshot RefreshMetadata(DesktopSnapshot snapshot) => snapshot with { Items = snapshot.Positions.Keys.Select(ItemFor).ToArray() };
 
+    /// <summary>Runs the same shell-view refresh Explorer invokes for F5; used by the desktop regression diagnostic.</summary>
+    internal void Refresh()
+    {
+        Marshal.ThrowExceptionForHR(((IShellView)View()).Refresh());
+        _indexOf.Clear();
+    }
+
     public DesktopSnapshot Read(bool batchPaints)
     {
         var clock = System.Diagnostics.Stopwatch.StartNew();

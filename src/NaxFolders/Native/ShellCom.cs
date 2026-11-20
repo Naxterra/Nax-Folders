@@ -157,6 +157,17 @@ internal interface IShellBrowser
     [PreserveSig] int QueryActiveShellView([MarshalAs(UnmanagedType.IUnknown)] out object? view);
 }
 
+[ComImport, Guid("000214E3-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IShellView
+{
+    [PreserveSig] int GetWindow(out IntPtr window);
+    [PreserveSig] int ContextSensitiveHelp([MarshalAs(UnmanagedType.Bool)] bool enter);
+    [PreserveSig] int TranslateAccelerator(IntPtr message);
+    [PreserveSig] int EnableModeless([MarshalAs(UnmanagedType.Bool)] bool enable);
+    [PreserveSig] int UIActivate(uint state);
+    [PreserveSig] int Refresh();
+}
+
 [ComImport, Guid("CDE725B0-CCC9-4519-917E-325D72FAB4CE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 internal interface IFolderView
 {

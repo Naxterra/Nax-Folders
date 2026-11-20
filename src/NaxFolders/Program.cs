@@ -53,7 +53,7 @@ public static class Program
                 return dragDiagnostic + 1 < args.Length ? Diagnostics.DesktopDragSelfTest.Run(Path.GetFullPath(args[dragDiagnostic + 1]),
                     args.Contains("--visual-drag-check"), args.Contains("--scroll-check"), args.Contains("--exit-while-scrolled"),
                     args.Contains("--corner-check-only"), args.Contains("--context-menu-check") || args.Contains("--context-menu-only"),
-                    args.Contains("--context-menu-only"), args.Contains("--match-category-layouts")) : 2;
+                    args.Contains("--context-menu-only"), args.Contains("--match-category-layouts"), args.Contains("--refresh-check")) : 2;
             int diagnostic = Array.IndexOf(args, "--self-test-redraw");
             if (diagnostic >= 0)
                 return diagnostic + 1 < args.Length ? Diagnostics.RedrawSelfTest.Run(Path.GetFullPath(args[diagnostic + 1]), args.Contains("--self-test-hover"), args.Contains("--self-test-oled")) : 2;

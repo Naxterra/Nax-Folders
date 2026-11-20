@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.14
+
+- Desktop refresh and icon repositioning now complete the requested composition before returning to partial item paints, clearing icon copies left outside their fences.
+- Explorer refresh now schedules viewport recovery even when the shell moves icons internally without the usual position notifications, keeping hidden rows inside scrolled fences.
+- Moving a fence repaints Explorer's compositing window along with its icons and keeps the drag preview until the asynchronous replacement frame completes, with a bounded fallback if painting fails.
+- Added desktop refresh regression checks for visible and hidden rows, saved scroll positions and fence geometry.
+
 ## 0.1.13
 
 - Upgrading from 0.1.11 or earlier removes the separate debug files those versions installed, which named folders of the machine that built them.

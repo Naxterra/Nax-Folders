@@ -630,6 +630,7 @@ namespace
     void OrdinaryPaintIsReadOnly()
     {
         Reset(); Surface surface; surface.Mark(ItemRect(0));
+        Require(PrepareIconSurface(surface.Image.Dc, false), "the unchanged layout was not prepared");
         Require(g_backdrop.Update(g_list, g_defView, g_instance, 1, [](ArgbSurface& image) { PaintFences(image.Dc); }), "native backdrop failed");
         Require(g_backdrop.Ready(), "native backdrop is not ready");
         GdiFlush(); std::vector<DWORD> original(surface.Image.Pixels, surface.Image.Pixels + 600 * 300);
@@ -640,6 +641,64 @@ namespace
         Require(!g_framePending && !g_framePosted, "ordinary paints scheduled another repaint");
         Require(SendMessageW(g_backdrop.Window(), WM_NCHITTEST, 0, 0) == HTTRANSPARENT, "the backdrop intercepted desktop input");
         g_backdrop.Reset();
+    }
+    void RefreshRepairClearsDisplacedGlyphs()
+    {
+        Reset(); Surface surface; RECT original = ItemRect(0); surface.Mark(original); Frame(surface);
+        Require(g_backdrop.Update(g_list, g_defView, g_instance, 1, [](ArgbSurface& image) { PaintFences(image.Dc); }), "backdrop failed");
+        // Refresh can temporarily reveal an item at a free desktop cell. The controller restores its saved slot,
+        // but those temporary pixels must be removed even when Explorer supplies no item draw at the old position.
+        POINT displaced = {470, 220};
+        SendMessageW(g_list, LVM_SETITEMPOSITION32, 0, reinterpret_cast<LPARAM>(&displaced));
+        RECT stray = ItemRect(0); surface.Mark(stray);
+        POINT restored = {100, 100}; SendMessageW(g_list, LVM_SETITEMPOSITION32, 0, reinterpret_cast<LPARAM>(&restored));
+        ListProc(g_list, FlushFrameMessage(), 0, 0, SubclassId, 0);
+        Frame(surface);
+        Require(surface.At(stray.left + 5, stray.top + 5) == 0, "refresh repair left a displaced icon painted outside its restored fence");
+        Require(surface.At(original.left + 5, original.top + 5) == Marker, "refresh repair lost the glyph at its saved slot");
+        g_backdrop.Reset();
+    }
+    void ForcedCompositionClearsRetainedTrails()
+    {
+        Reset(); Surface surface; RECT item = ItemRect(0); surface.Mark(item); Frame(surface);
+        Require(g_backdrop.Update(g_list, g_defView, g_instance, 1, [](ArgbSurface& image) { PaintFences(image.Dc); }), "backdrop failed");
+        surface.Image.Pixels[220 * 600 + 470] = Marker;
+        g_forceFrame = true;
+        Frame(surface);
+        Require(surface.At(470, 220) == 0, "a forced composition was consumed without replacing the stale Explorer target");
+        Require(surface.At(item.left + 5, item.top + 5) == Marker, "the forced composition lost a retained glyph");
+        g_backdrop.Reset();
+    }
+    void ExplorerRefreshResumesRecovery()
+    {
+        Reset(); Surface surface; surface.Mark(ItemRect(0)); Frame(surface);
+        g_itemLayoutReusable = true;
+        for (int guard = 0; guard < 3; guard++)
+        {
+            g_renderBusy = guard == 0; g_shellCallDepth = guard == 1; g_paintBatchDepth = guard == 2;
+            SendMessageW(g_list, WM_SETREDRAW, FALSE, 0);
+            SendMessageW(g_list, WM_SETREDRAW, TRUE, 0);
+            Require(g_itemLayoutReusable && !g_framePosted, "a guarded shell transaction scheduled another recovery");
+        }
+        g_renderBusy = false; g_shellCallDepth = g_paintBatchDepth = 0;
+        SendMessageW(g_list, WM_SETREDRAW, FALSE, 0);
+        Require(!g_itemLayoutReusable && g_framePosted, "Explorer's refresh start did not schedule recovery without a redraw-enable message");
+        SendMessageW(g_list, WM_SETREDRAW, TRUE, 0);
+        Require(!g_itemLayoutReusable && g_framePosted, "Explorer's redraw restart did not invalidate the old layout or schedule composition");
+        bool recovery = false;
+        ULONGLONG deadline = GetTickCount64() + 700;
+        while (!recovery && GetTickCount64() < deadline)
+        {
+            MSG message = {};
+            if (PeekMessageW(&message, g_list, WM_TIMER, WM_TIMER, PM_REMOVE))
+            {
+                recovery = message.wParam == PositionsTimer;
+                DispatchMessageW(&message);
+            }
+            else Sleep(5);
+        }
+        Require(recovery, "Explorer's refresh did not schedule viewport position recovery");
+        KillTimer(g_list, FlushFrameTimer); g_framePosted = false;
     }
     int redrawToggles;
     LRESULT CALLBACK CountRedrawToggles(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR)
@@ -712,6 +771,7 @@ namespace
     void ObservedItemReplacesOldPixels()
     {
         Reset(); Surface source; RECT item = ItemRect(0); source.Mark(item);
+        Require(PrepareIconSurface(source.Image.Dc, false), "the unchanged layout was not prepared");
         Require(g_backdrop.Update(g_list, g_defView, g_instance, 1, [](ArgbSurface& image) { PaintFences(image.Dc); }), "backdrop failed");
         Frame(source);
         for (int pass = 0; pass < 12; pass++)
@@ -851,6 +911,19 @@ namespace
             g_paintBatchDepth = 1; // Deliberately hold the replacement frame past release.
             EndDrag(commit);
             Require(g_previewRetiring && IsWindowVisible(g_ghost), "release hid the preview before replacement pixels existed");
+            if (commit)
+            {
+                // Real Explorer keeps its asynchronous positioning transaction suppressed beyond 250 ms on some
+                // drops. Pump the real timers while holding that transaction, then complete the frame below.
+                ULONGLONG deadline = GetTickCount64() + 350;
+                while (GetTickCount64() < deadline)
+                {
+                    MSG message = {};
+                    if (PeekMessageW(&message, g_list, WM_TIMER, WM_TIMER, PM_REMOVE)) DispatchMessageW(&message);
+                    else Sleep(5);
+                }
+                Require(g_previewRetiring && IsWindowVisible(g_ghost), "the preview timed out before a normal delayed shell paint completed");
+            }
             CompletePreviewTransition();
             Require(IsWindowVisible(g_ghost), "a queued frame retired the preview too early");
             g_framePosted = false; KillTimer(g_list, FlushFrameTimer);
@@ -879,6 +952,40 @@ namespace
         g_paintBatchDepth = 1; PaintTransitionFrame(); g_paintBatchDepth = 0;
         Require(redrawRequests == 1, "an unfinished positioning batch painted its partial target");
         RemoveWindowSubclass(g_list, CountRedraws, 0x4241);
+    }
+    int ownerPaints;
+    bool ownerRepaintQueuedFrame;
+    LRESULT CALLBACK CountOwnerPaints(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR)
+    {
+        if (message == WM_PAINT)
+        {
+            ownerPaints++;
+            SendMessageW(g_list, WM_SETREDRAW, FALSE, 0);
+            SendMessageW(g_list, WM_SETREDRAW, TRUE, 0);
+            ownerRepaintQueuedFrame |= g_framePosted;
+        }
+        return DefSubclassProc(hwnd, message, wParam, lParam);
+    }
+    void TransitionInvalidatesCompositingOwner()
+    {
+        Reset();
+        HWND owner = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"Private compositing owner",
+            WS_POPUP | WS_VISIBLE, -32000, -32000, 32, 32, nullptr, nullptr, g_instance, nullptr);
+        Require(owner != nullptr, "private compositing owner failed");
+        HWND previous = g_defView; g_defView = owner;
+        struct RestoreOwner { HWND Previous; ~RestoreOwner() { DestroyWindow(g_defView); g_defView = Previous; } } restore{previous};
+        SetWindowSubclass(owner, CountOwnerPaints, 0x4242, 0);
+        ValidateRect(owner, nullptr); ownerPaints = 0; ownerRepaintQueuedFrame = false;
+        PaintTransitionFrame();
+        Require(ownerPaints > 0, "the transition did not repaint Explorer's compositing owner");
+        int completed = ownerPaints;
+        g_paintBatchDepth = 1; PaintTransitionFrame(); g_paintBatchDepth = 0;
+        Require(ownerPaints == completed, "an unfinished position transaction repainted the owner");
+        g_previewRetiring = true; g_framePosted = true;
+        ListProc(g_list, FlushFrameMessage(), 0, 0, SubclassId, 0);
+        g_previewRetiring = false;
+        Require(ownerPaints > completed, "the deferred preview handoff did not repaint the compositing owner");
+        Require(!ownerRepaintQueuedFrame, "a repaint's internal redraw toggle queued a recovery and suppressed its own frame");
     }
     void StationaryTitleClickDoesNotPaint()
     {
@@ -1210,6 +1317,10 @@ int main()
     run("drag_capture_flushes_pending_layout", "A drag cannot mark unpainted scroll geometry reusable or capture a previously queued page.", DragPendingLayout);
     run("drag_preview_excludes_overlapping_neighbors", "An overlapping fence's glyph stays out of the moving fence preview.", PreviewOwnership);
     run("ordinary_explorer_paints_leave_the_icon_target_untouched", "One hundred ordinary paints do no erasing, icon-plane upload or fence redraw; the independent backdrop passes input through.", OrdinaryPaintIsReadOnly);
+    run("refresh_position_repair_clears_displaced_glyphs", "A temporary refresh position leaves no painted copy outside the restored fence, even without item redraw notifications there.", RefreshRepairClearsDisplacedGlyphs);
+    run("forced_composition_replaces_stale_target_pixels", "A requested composition clears stale pixels while retaining the saved glyphs.", ForcedCompositionClearsRetainedTrails);
+    run("explorer_refresh_redraw_restart_recovers_viewports", "Explorer's redraw restart invalidates old geometry, queues one composition and schedules a viewport recovery notification.", ExplorerRefreshResumesRecovery);
+    run("preview_transition_repaints_explorer_compositing_owner", "A completed drop invalidates the owning composited view and its children; unfinished position batches defer it.", TransitionInvalidatesCompositingOwner);
     run("read_only_shell_batches_do_not_toggle_visibility_or_redraw", "Eighty unchanged shell readings preserve geometry and drawing state; only actual positioning schedules a new frame.", ReadBatchDoesNotRepaint);
     run("independent_background_preserves_glyph_colors_and_alpha", "Compositing retains opaque and translucent glyph colors over light/dark wallpapers, including OLED opacity.", BackdropPreservesColors);
     run("ordinary_paint_captures_only_the_drawn_item", "A single-item repaint refreshes that glyph and leaves unrelated retained pixels untouched even with a full-viewport DC clip.", CaptureOnlyPaintedItem);

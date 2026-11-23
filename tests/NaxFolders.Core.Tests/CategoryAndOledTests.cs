@@ -161,5 +161,18 @@ internal static class CategoryAndOledTests
             Check.That(previous == 0 && OledProtection.Opacity(true, TimeSpan.FromDays(100)) == 0, "fully hidden");
             Check.That(OledProtection.Opacity(true, TimeSpan.Zero) == 255 && OledProtection.Opacity(false, TimeSpan.FromDays(100)) == 255, "wake and disable restore brightness");
         });
+        Add("oled_custom_delays_are_clamped_and_persist", "Custom OLED fade and hide delays clamp inverted or extreme values, drive opacity curves and survive JSON serialization.", () =>
+        {
+            var (fade, hide) = OledProtection.NormalizeDelays(1, 0);
+            Check.That(fade == OledProtection.MinFadeSeconds && hide == fade + 5, "out-of-range delays are clamped with a five-second fade window");
+            Check.That(OledProtection.Opacity(true, TimeSpan.FromSeconds(120), 120, 180) == 255, "custom fade start stays bright");
+            Check.That(OledProtection.Opacity(true, TimeSpan.FromSeconds(150), 120, 180) is > 120 and < 135, "custom midpoint is half-faded");
+            Check.That(OledProtection.Opacity(true, TimeSpan.FromSeconds(180), 120, 180) == 0, "custom hide time reaches zero");
+            var layout = new DesktopLayout();
+            layout.Settings.OledFadeSeconds = 120;
+            layout.Settings.OledHideSeconds = 180;
+            DesktopLayout loaded = LayoutJson.Deserialize(LayoutJson.Serialize(layout));
+            Check.That(loaded.Settings.OledFadeSeconds == 120 && loaded.Settings.OledHideSeconds == 180, "custom OLED delays round-trip");
+        });
     }
 }

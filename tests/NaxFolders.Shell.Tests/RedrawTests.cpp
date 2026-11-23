@@ -282,7 +282,7 @@ namespace
         QueryPerformanceCounter(&end);
         double elapsed = (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart;
         std::printf("Drag benchmark: 120 native updates %.2f ms\n", elapsed);
-        ListProc(g_list, g_stateMessage, 0, 0, SubclassId, 0);
+        ListProc(g_list, g_stateMessage, g_token, 0, SubclassId, 0);
         Require(g_drag == DragMode::Move && g_stateDeferred, "a background state update cancelled the drag");
         EndDrag(false); DestroyGhost();
         Require(!g_previewActive && g_drag == DragMode::None, "cancel did not restore the source fence");
@@ -299,13 +299,16 @@ namespace
         Reset();
         UINT command = RegisterWindowMessageW(DiagnosticDragMessage);
         g_state.DiagnosticMode = 0;
-        Require(ListProc(g_list, command, 1, MAKELPARAM(100, 40), SubclassId, 0) == 0 && g_drag == DragMode::None,
+        WPARAM tokenHi = g_token & ~WPARAM{0xFFFF};
+        Require(ListProc(g_list, command, tokenHi | 1, MAKELPARAM(100, 40), SubclassId, 0) == 0 && g_drag == DragMode::None,
             "normal controller accepted diagnostic dragging");
         g_state.DiagnosticMode = 1;
-        Require(ListProc(g_list, command, 1, MAKELPARAM(100, 40), SubclassId, 0) == 1 && g_drag == DragMode::Move,
+        Require(ListProc(g_list, command, (tokenHi ^ 0x10000ULL) | 1, MAKELPARAM(100, 40), SubclassId, 0) == 0 && g_drag == DragMode::None,
+            "diagnostic drag accepted a foreign token");
+        Require(ListProc(g_list, command, tokenHi | 1, MAKELPARAM(100, 40), SubclassId, 0) == 1 && g_drag == DragMode::Move,
             "opted-in controller did not enter the production drag path");
         Require(GetCapture() != g_list, "diagnostic dragging captured real pointer input");
-        ListProc(g_list, command, 4, 0, SubclassId, 0);
+        ListProc(g_list, command, tokenHi | 4, 0, SubclassId, 0);
         g_state.DiagnosticMode = 0;
         Require(g_drag == DragMode::None, "diagnostic cancellation did not end the drag");
     }
@@ -405,7 +408,7 @@ namespace
         UINT message = RegisterWindowMessageW(PaintBatchMessage);
         LONG_PTR oldStyle = GetWindowLongPtrW(g_list, GWL_STYLE);
         SetWindowLongPtrW(g_list, GWL_STYLE, oldStyle | WS_VISIBLE);
-        WPARAM owner = g_state.ControllerProcessId;
+        WPARAM owner = g_token;
         Require(ListProc(g_list, message, owner + 1, 1, SubclassId, 0) == -1, "an unrelated process paused the desktop");
         Require(ListProc(g_list, message, owner, 1, SubclassId, 0) == 1, "paint transaction was refused");
         ListProc(g_list, message, owner, 1, SubclassId, 0);
@@ -437,7 +440,7 @@ namespace
         Require(IdentityKey(L"C:\\Desk\\Game.lnk") == 0xC5C232E2528E016CULL, "ASCII native key differs from managed key");
         Require(IdentityKey(L"C:\\Desk\\\u00C4pfel \U0001F3AE.lnk") == 0x6087999A8E063B06ULL, "UTF-16 native key differs from managed key");
         UINT message = RegisterWindowMessageW(SnapshotMessage);
-        Require(ListProc(g_list, message, g_state.ControllerProcessId + 1, 0, SubclassId, 0) == 0, "unrelated process requested a desktop snapshot");
+        Require(ListProc(g_list, message, g_token + 1, 0, SubclassId, 0) == 0, "unrelated process requested a desktop snapshot");
     }
     void CoalescedFrames()
     {
@@ -472,7 +475,7 @@ namespace
         QueueFrame();
         for (int paint = 0; paint < 80; paint++) ListProc(g_list, WM_PAINT, 0, 0, SubclassId, 0);
         Require(g_framePosted && g_beginFrames == begun, "deferred position updates recomposed a frame per item");
-        ListProc(g_list, FlushFrameMessage(), 0, 0, SubclassId, 0);
+        ListProc(g_list, FlushFrameMessage(), g_token, 0, SubclassId, 0);
         Require(!g_framePosted && g_forceFrame, "the queued final frame did not release repainting");
         Frame(surface);
         Require(g_beginFrames == begun + 1, "the final queued frame was not rendered");
@@ -982,7 +985,7 @@ namespace
         g_paintBatchDepth = 1; PaintTransitionFrame(); g_paintBatchDepth = 0;
         Require(ownerPaints == completed, "an unfinished position transaction repainted the owner");
         g_previewRetiring = true; g_framePosted = true;
-        ListProc(g_list, FlushFrameMessage(), 0, 0, SubclassId, 0);
+        ListProc(g_list, FlushFrameMessage(), g_token, 0, SubclassId, 0);
         g_previewRetiring = false;
         Require(ownerPaints > completed, "the deferred preview handoff did not repaint the compositing owner");
         Require(!ownerRepaintQueuedFrame, "a repaint's internal redraw toggle queued a recovery and suppressed its own frame");
@@ -1016,9 +1019,9 @@ namespace
         HWND receiver = CreateWindowExW(0, L"STATIC", L"Context test receiver", 0, 0, 0, 0, 0, nullptr, nullptr, g_instance, nullptr);
         Require(receiver != nullptr, "context receiver failed");
         SetWindowSubclass(receiver, ReceiveContextEvent, 0x4244, 0);
-        auto previousWindow = g_state.ControllerWindow; auto previousPid = g_state.ControllerProcessId;
-        g_state.ControllerWindow = reinterpret_cast<long long>(receiver); g_state.ControllerProcessId = GetCurrentProcessId();
-        struct Cleanup { HWND Window; long long Previous; unsigned int Pid; ~Cleanup() { DestroyWindow(Window); g_state.ControllerWindow = Previous; g_state.ControllerProcessId = Pid; } } cleanup{receiver, previousWindow, previousPid};
+        auto previousWindow = g_controllerWindow; auto previousPid = g_controllerPid;
+        g_controllerWindow = receiver; g_controllerPid = GetCurrentProcessId();
+        struct Cleanup { HWND Window; HWND Previous; DWORD Pid; ~Cleanup() { DestroyWindow(Window); g_controllerWindow = Previous; g_controllerPid = Pid; } } cleanup{receiver, previousWindow, previousPid};
         POINT blank = {420, 250};
         Require(ContextFenceAt(blank) == 0, "empty body space did not belong to its fence");
         ListProc(g_list, WM_RBUTTONDOWN, 0, MAKELPARAM(blank.x, blank.y), SubclassId, 0);
@@ -1135,37 +1138,38 @@ namespace
         g_detachPending = false;
         {
             ShellCall call;
-            ListProc(g_list, g_detachMessage, 0, 0, SubclassId, 0);
+            ListProc(g_list, g_detachMessage, g_token, 0, SubclassId, 0);
             Require(g_detachPending, "a detach inside a pumping shell call ran at once");
             ListProc(g_list, WM_TIMER, DetachTimer, 0, SubclassId, 0);
             Require(g_detachPending, "the detach timer ran while the shell call was still active");
         }
         g_detachPending = false; g_renderBusy = true;
-        ListProc(g_list, g_detachMessage, 0, 0, SubclassId, 0);
+        ListProc(g_list, g_detachMessage, g_token, 0, SubclassId, 0);
         Require(g_detachPending, "a detach during icon surface preparation ran at once");
         g_renderBusy = false;
         ListProc(g_list, WM_TIMER, DetachTimer, 0, SubclassId, 0);
         Require(!g_detachPending, "the deferred detach did not run once the paint had finished");
-        ListProc(g_list, g_detachMessage, 0, 0, SubclassId, 0);
+        ListProc(g_list, g_detachMessage, g_token, 0, SubclassId, 0);
         Require(!g_detachPending, "an idle detach was deferred");
         KillTimer(g_list, DetachTimer);
     }
     void DelayedNoticeIsResent()
     {
         Reset(); RegisteredMessages messages; contextEvents.clear();
-        auto previousWindow = g_state.ControllerWindow; auto previousSequence = g_state.Sequence;
-        g_state.ControllerWindow = 0; g_state.Sequence = 41;
+        auto previousWindow = g_controllerWindow; auto previousPid = g_controllerPid; auto previousSequence = g_state.Sequence;
+        g_controllerWindow = nullptr; g_state.Sequence = 41;
         Notify(EventKind::FenceRectChanged, 0, RECT{10, 20, 110, 120});
         Require(g_notices.size() == 1, "an undelivered fence move was dropped");
         Notify(EventKind::FenceRectChanged, 0, RECT{30, 40, 130, 140});
         Require(g_notices.size() == 1 && g_notices[0].Rect.left == 30, "a newer move of the same fence did not replace the older one");
         g_stateDeferred = false;
-        ListProc(g_list, g_stateMessage, 0, 0, SubclassId, 0);
+        ListProc(g_list, g_stateMessage, g_token, 0, SubclassId, 0);
         Require(g_stateDeferred, "a publication was applied while a fence move had not reached the controller");
         HWND receiver = CreateWindowExW(0, L"STATIC", L"Notice test receiver", 0, 0, 0, 0, 0, nullptr, nullptr, g_instance, nullptr);
         Require(receiver != nullptr, "notice receiver failed");
         SetWindowSubclass(receiver, ReceiveContextEvent, 0x4245, 0);
-        g_state.ControllerWindow = reinterpret_cast<long long>(receiver);
+        g_controllerWindow = receiver;
+        g_controllerPid = GetCurrentProcessId();
         g_state.Sequence = 42;
         RetryNotices();
         Require(contextEvents.size() == 1 && contextEvents[0].Kind == static_cast<int>(EventKind::FenceRectChanged) && contextEvents[0].Left == 30,
@@ -1173,7 +1177,7 @@ namespace
         Require(contextEvents[0].ScreenX == 41, "the delayed move lost the publication its fence index refers to");
         Require(g_notices.empty() && !g_stateDeferred, "the held publication was not released after delivery");
         DestroyWindow(receiver);
-        g_state.ControllerWindow = 0;
+        g_controllerWindow = nullptr;
         Notify(EventKind::ScrollChanged, 0, RECT{2, 0, 0, 0});
         int serial = g_notices.empty() ? 0 : g_notices[0].Serial;
         RetryNotices();
@@ -1192,7 +1196,7 @@ namespace
         Require(g_notices.size() == MaxNotices && g_notices.back().Rect.left == 999 && moves == MaxFences + 1, "a full queue dropped a fence move instead of a scroll");
         g_notices.clear();
         KillTimer(g_list, NoticeTimer); g_stateDeferred = false;
-        g_state.ControllerWindow = previousWindow; g_state.Sequence = previousSequence;
+        g_controllerWindow = previousWindow; g_controllerPid = previousPid; g_state.Sequence = previousSequence;
     }
     void ParkedSelectionIsNotDragged()
     {
@@ -1254,13 +1258,75 @@ namespace
     void QuickHideRecoversWithoutController()
     {
         Reset();
-        auto previousWindow = g_state.ControllerWindow;
-        g_state.ControllerWindow = 0; g_state.HiddenAll = 1; g_state.Count = 0;
+        auto previousWindow = g_controllerWindow;
+        g_controllerWindow = nullptr; g_state.HiddenAll = 1; g_state.Count = 0;
         POINT blank = {590, 290};
         Require(!ItemAt(blank), "the test point lies on an icon");
         ListProc(g_list, WM_LBUTTONDBLCLK, 0, MAKELPARAM(blank.x, blank.y), SubclassId, 0);
         Require(g_state.HiddenAll == 0, "hidden icons stayed hidden although the controller did not answer");
-        g_state.ControllerWindow = previousWindow; g_state.Count = 1;
+        g_controllerWindow = previousWindow; g_state.Count = 1;
+    }
+    void ResizedIconSurvivesPartialNeighbourPaint()
+    {
+        Reset();
+        LVITEMW second = {}; wchar_t secondTitle[] = L"Neighbour";
+        second.mask = LVIF_TEXT | LVIF_IMAGE; second.iItem = 1; second.pszText = secondTitle; second.iImage = 0;
+        int neighbour = static_cast<int>(SendMessageW(g_list, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&second)));
+        Require(neighbour == 1, "neighbour test item failed");
+        SendMessageW(g_list, LVM_SETITEMPOSITION, 1, MAKELPARAM(240, 120));
+        Surface surface;
+        RECT firstRect = ItemRect(0), neighbourRect = ItemRect(1);
+        surface.Mark(firstRect);
+        surface.Mark(neighbourRect);
+        Frame(surface);
+        Require(surface.At(firstRect.left + 5, firstRect.top + 5) == Marker, "initial Frame did not retain item 0 marker");
+        // Change item 0's label length so its LVIR_BOUNDS changes while the next paint is clipped only to item 1.
+        wchar_t longer[] = L"Retained icon with a much longer label";
+        LVITEMW rename = {}; rename.mask = LVIF_TEXT; rename.iItem = 0; rename.pszText = longer;
+        SendMessageW(g_list, LVM_SETITEMTEXTW, 0, reinterpret_cast<LPARAM>(&rename));
+        int saved = SaveDC(surface.Image.Dc);
+        IntersectClipRect(surface.Image.Dc, neighbourRect.left, neighbourRect.top, neighbourRect.right, neighbourRect.bottom);
+        g_itemLayoutReusable = false;
+        Require(PrepareIconSurface(surface.Image.Dc, false), "partial neighbour paint failed to prepare surface");
+        RestoreDC(surface.Image.Dc, saved);
+        ArgbSurface backdrop(600, 300); backdrop.Clear();
+        FillArgb(backdrop.Dc, RECT{0, 0, 600, 300}, 0xC0101218);
+        g_icons.PreserveIcons(backdrop, 255);
+        GdiFlush();
+        DWORD preserved = backdrop.Pixels[static_cast<size_t>(firstRect.top + 5) * 600 + firstRect.left + 5];
+        DWORD untouched = backdrop.Pixels[static_cast<size_t>(290) * 600 + 590];
+        wchar_t restore[] = L"Retained icon"; rename.pszText = restore;
+        SendMessageW(g_list, LVM_SETITEMTEXTW, 0, reinterpret_cast<LPARAM>(&rename));
+        SendMessageW(g_list, LVM_DELETEITEM, neighbour, 0);
+        Require(preserved != untouched, "resizing an icon during a partial neighbour paint wiped its glyph and dimmed it under the backdrop");
+    }
+    void AllFourResizeCornersUseDiagonalCursors()
+    {
+        Require(CursorFor(EdgeLeft | EdgeTop) == IDC_SIZENWSE, "top-left corner did not use NWSE cursor");
+        Require(CursorFor(EdgeRight | EdgeBottom) == IDC_SIZENWSE, "bottom-right corner did not use NWSE cursor");
+        Require(CursorFor(EdgeRight | EdgeTop) == IDC_SIZENESW, "top-right corner did not use NESW cursor");
+        Require(CursorFor(EdgeLeft | EdgeBottom) == IDC_SIZENESW, "bottom-left corner did not use NESW cursor");
+        Require(CursorFor(EdgeLeft) == IDC_SIZEWE && CursorFor(EdgeRight) == IDC_SIZEWE, "horizontal edge cursor changed");
+        Require(CursorFor(EdgeTop) == IDC_SIZENS && CursorFor(EdgeBottom) == IDC_SIZENS, "vertical edge cursor changed");
+    }
+    void ProtocolV10RejectsForeignTokens()
+    {
+        Reset(); RegisteredMessages messages;
+        WPARAM wrong = g_token ^ 0x10000ULL;
+        g_framePosted = true;
+        Require(ListProc(g_list, FlushFrameMessage(), wrong, 0, SubclassId, 0) == 0 && g_framePosted, "FlushFrame accepted a foreign token");
+        g_framePosted = false;
+        g_detachPending = false;
+        {
+            ShellCall call;
+            Require(ListProc(g_list, g_detachMessage, wrong, 0, SubclassId, 0) == 0 && !g_detachPending, "Detach accepted a foreign token");
+        }
+        g_stateDeferred = false;
+        Notify(EventKind::FenceRectChanged, 0, RECT{10, 20, 110, 120});
+        Require(ListProc(g_list, g_stateMessage, wrong, 0, SubclassId, 0) == 0 && !g_stateDeferred, "StateChanged accepted a foreign token");
+        g_notices.clear(); KillTimer(g_list, NoticeTimer);
+        UINT query = RegisterWindowMessageW(QueryPaintMessage);
+        Require(ListProc(g_list, query, wrong, 0, SubclassId, 0) == 0, "QueryPaint accepted a foreign token");
     }
 }
 int main()
@@ -1276,6 +1342,7 @@ int main()
     SetWindowSubclass(g_defView, DefViewProc, SubclassId, 0);
     SetWindowSubclass(g_list, ListProc, SubclassId, 0);
     g_layered = true; g_state.HeaderHeight = 32; g_state.FontHeight = 15; g_state.Count = 1;
+    g_token = 0x5A3C91000042ULL;
     int failed = 0;
     auto run = [&](const char* name, const char* scenario, auto body)
     {
@@ -1342,6 +1409,9 @@ int main()
     run("parked_icons_return_to_free_cells_in_linear_time", "Icons brought back on screen skip occupied and partly covered cells, share the first cell on a full desktop, and five thousand of them are placed quickly.", FreeCellsSkipOccupiedIcons);
     run("hostile_or_half_written_state_is_bounded_or_refused", "Out-of-range counts, cells and coordinates are clamped, a 300 percent title bar is kept, and a publication being written is not taken.", HostileStateIsNormalized);
     run("quick_hide_recovers_when_the_controller_does_not_answer", "A desktop double-click shows hidden icons again when the controller does not respond.", QuickHideRecoversWithoutController);
+    run("resized_icon_survives_partial_neighbour_paint_without_dimming", "An icon whose bounding rect changes during a partial paint clipped to a neighbour keeps its glyph and is not dimmed by the backdrop.", ResizedIconSurvivesPartialNeighbourPaint);
+    run("all_four_resize_corners_use_diagonal_cursors", "All four fence resize corners return the matching diagonal resize cursor.", AllFourResizeCornersUseDiagonalCursors);
+    run("protocol_v10_rejects_foreign_tokens_on_control_messages", "Control messages with a mismatched token are refused and leave native state untouched.", ProtocolV10RejectsForeignTokens);
     KillTimer(g_list, HoverTimer);
     RemoveWindowSubclass(g_list, ListProc, SubclassId);
     RemoveWindowSubclass(g_defView, DefViewProc, SubclassId); DestroyWindow(g_defView); g_icons.Reset(); ImageList_Destroy(images);

@@ -158,35 +158,54 @@ internal sealed class DesktopIcons
     private IFolderView View()
     {
         if (_view is not null) return _view;
-        _windows = Activator.CreateInstance(Type.GetTypeFromCLSID(ShellNative.CLSID_ShellWindows)!);
-        if (_windows is not IShellWindows windows) throw new COMException("ShellWindows is not available.");
-        object location = 0; // CSIDL_DESKTOP
-        object root = null!;
-        const int SWC_DESKTOP = 8;
-        const int SWFO_NEEDDISPATCH = 1;
-        if (windows.FindWindowSW(ref location, ref root, SWC_DESKTOP, out _, SWFO_NEEDDISPATCH, out object? dispatch) != 0 || dispatch is not Native.IServiceProvider provider)
-            throw new COMException("The desktop window was not found.");
+        object? created = Activator.CreateInstance(Type.GetTypeFromCLSID(ShellNative.CLSID_ShellWindows)!);
+        if (created is not IShellWindows windows)
+        {
+            ShellNative.Release(created);
+            throw new COMException("ShellWindows is not available.");
+        }
         try
         {
-            Guid service = ShellNative.SID_STopLevelBrowser;
-            Guid iid = ShellNative.IID_IShellBrowser;
-            if (provider.QueryService(ref service, ref iid, out IntPtr browserPointer) != 0) throw new COMException("The desktop browser is not available.");
-            var browser = (IShellBrowser)Marshal.GetObjectForIUnknown(browserPointer);
-            Marshal.Release(browserPointer);
+            object location = 0; // CSIDL_DESKTOP
+            object root = null!;
+            const int SWC_DESKTOP = 8;
+            const int SWFO_NEEDDISPATCH = 1;
+            if (windows.FindWindowSW(ref location, ref root, SWC_DESKTOP, out _, SWFO_NEEDDISPATCH, out object? dispatch) != 0)
+                throw new COMException("The desktop window was not found.");
             try
             {
-                if (browser.QueryActiveShellView(out object? view) != 0 || view is not IFolderView folderView) throw new COMException("The desktop view is not available.");
-                _view = folderView;
-                return folderView;
+                if (dispatch is not Native.IServiceProvider provider) throw new COMException("The desktop window was not found.");
+                Guid service = ShellNative.SID_STopLevelBrowser;
+                Guid iid = ShellNative.IID_IShellBrowser;
+                if (provider.QueryService(ref service, ref iid, out IntPtr browserPointer) != 0) throw new COMException("The desktop browser is not available.");
+                var browser = (IShellBrowser)Marshal.GetObjectForIUnknown(browserPointer);
+                Marshal.Release(browserPointer);
+                try
+                {
+                    if (browser.QueryActiveShellView(out object? view) != 0) throw new COMException("The desktop view is not available.");
+                    if (view is not IFolderView folderView)
+                    {
+                        ShellNative.Release(view);
+                        throw new COMException("The desktop view is not available.");
+                    }
+                    _windows = created;
+                    _view = folderView;
+                    return folderView;
+                }
+                finally
+                {
+                    ShellNative.Release(browser);
+                }
             }
             finally
             {
-                ShellNative.Release(browser);
+                ShellNative.Release(dispatch);
             }
         }
-        finally
+        catch
         {
-            ShellNative.Release(dispatch);
+            ShellNative.Release(created);
+            throw;
         }
     }
 

@@ -57,6 +57,10 @@ internal sealed class DesktopController
     private HwndSource? _messageWindow;
     private TrayIcon? _tray;
     private ExplorerBridge? _bridge;
+    internal ExplorerBridge DiagnosticBridge => _bridge ?? throw new InvalidOperationException("The desktop bridge is unavailable.");
+    private SettingsWindow? _settingsWindow;
+    private RulesWindow? _rulesWindow;
+    private bool _oledFadePaused;
     private IntPtr _progman;
     private DesktopSnapshot? _snapshot;
     private DesktopSnapshot? _nativeSnapshot;
@@ -292,12 +296,18 @@ internal sealed class DesktopController
         _watchdog.Stop();
         _periodicSync.Stop();
         _appearanceTimer.Stop();
+        _syncTimer.Stop();
+        _displayTimer.Stop();
         _saveTimer.Stop();
         Save();
+        _settingsWindow?.Close();
+        _rulesWindow?.Close();
         foreach (FileSystemWatcher watcher in _watchers) watcher.Dispose();
         // The module shows every icon again and stops drawing; it would also do that by itself once this process ends.
         _bridge?.Dispose();
         _tray?.Dispose();
+        _messageWindow?.Dispose();
+        _messageWindow = null;
         _worker.Dispose();
         Log.Write("Stopped; the Explorer module was told to detach.");
     }
@@ -346,14 +356,22 @@ internal sealed class DesktopController
         }
         if (message == TrayIcon.CallbackMessage)
         {
+            // Under NOTIFYICON_VERSION_4 Windows sends WM_RBUTTONUP + WM_CONTEXTMENU and WM_LBUTTONUP + NIN_SELECT.
+            // Listening only to the version-4 semantic events prevents a second tray menu from opening immediately.
             int trayEvent = TrayIcon.EventOf(lParam);
-            if (trayEvent is Win32.WM_CONTEXTMENU or Win32.WM_RBUTTONUP or Win32.WM_LBUTTONUP or 0x400 /* NIN_SELECT */ or 0x401 /* NIN_KEYSELECT */)
+            if (!_shuttingDown && trayEvent is Win32.WM_CONTEXTMENU or 0x400 /* NIN_SELECT */ or 0x401 /* NIN_KEYSELECT */)
                 _ui.BeginInvoke(ShowTrayMenu);
             handled = true;
             return IntPtr.Zero;
         }
-        if (message == (int)_taskbarCreated) _ui.BeginInvoke(OnExplorerRestarted);
-        else if (message == Win32.WM_DISPLAYCHANGE || (message == Win32.WM_SETTINGCHANGE && (int)wParam == SpiSetWorkArea)) Restart(_displayTimer);
+        if (message == (int)_taskbarCreated)
+            _ui.BeginInvoke(() =>
+            {
+                if (_shuttingDown) return;
+                if (_progman == ExplorerWindows.Progman) _tray?.Add();
+                else OnExplorerRestarted();
+            });
+        else if (!_shuttingDown && (message == Win32.WM_DISPLAYCHANGE || (message == Win32.WM_SETTINGCHANGE && (int)wParam == SpiSetWorkArea))) Restart(_displayTimer);
         return IntPtr.Zero;
     }
 
@@ -462,9 +480,11 @@ internal sealed class DesktopController
 
     private void OnExplorerRestarted()
     {
+        IntPtr progman = ExplorerWindows.Progman;
+        if (_shuttingDown || progman == IntPtr.Zero || progman == _progman) return;
         Log.Write("Explorer restarted.");
         _tray?.Add();
-        _progman = ExplorerWindows.Progman;
+        _progman = progman;
         _attachFailures = 0;
         // A new Explorer numbers its reports from one again.
         _takenNotices.Clear(); _takenOrder.Clear();
@@ -511,6 +531,7 @@ internal sealed class DesktopController
 
     private void OnDisplayChanged()
     {
+        if (_shuttingDown || !_layoutLoaded) return;
         _nativeSnapshot = null;
         // While a display driver restarts, no monitor may be reported. The monitors known so far stay, and the change is
         // looked at again shortly, so no empty monitor setup is ever taken or saved.
@@ -1040,12 +1061,17 @@ internal sealed class DesktopController
         catch (COMException ex)
         {
             Log.Write("Reading Explorer's desktop failed: " + ex.Message);
-            await _worker.Run(() =>
+            try
             {
-                _icons.Reset();
-                return true;
-            });
+                await _worker.Run(() =>
+                {
+                    _icons.Reset();
+                    return true;
+                });
+            }
+            catch (OperationCanceledException) when (_shuttingDown) { }
         }
+        catch (OperationCanceledException) when (_shuttingDown) { }
         finally
         {
             _syncing = false;
@@ -1186,15 +1212,22 @@ internal sealed class DesktopController
         var taken = fenceRects.Select(rect => new RectD(rect.Left, rect.Top, rect.Width, rect.Height)).ToList();
         taken.AddRange(snapshot.Positions.Where(pair => !strangers.Contains(pair.Key)).Select(pair => new RectD(pair.Value.X - grid.AnchorInset, pair.Value.Y, grid.CellWidth, grid.CellHeight)));
         var (originX, originY) = ViewOrigin();
-        RectD area = Primary.WorkAreaDip;
-        var workPixels = new RectD(Primary.WorkLeft - originX, Primary.WorkTop - originY, area.Width * Primary.Scale, area.Height * Primary.Scale);
         foreach (string id in strangers)
         {
+            var position = snapshot.Positions[id];
+            MonitorInfo monitor = FenceViewport.IsParked(position)
+                ? Primary
+                : MonitorAtScreenPoint(position.X - grid.AnchorInset + grid.CellWidth / 2 + originX, position.Y + grid.CellHeight / 2 + originY);
+            RectD area = monitor.WorkAreaDip;
+            var workPixels = new RectD(monitor.WorkLeft - originX, monitor.WorkTop - originY, area.Width * monitor.Scale, area.Height * monitor.Scale);
             var (freeX, freeY) = Snapping.FindFreeCell(workPixels, grid.CellWidth, grid.CellHeight, taken);
             targets[id] = ((int)freeX + grid.AnchorInset, (int)freeY);
             taken.Add(new RectD(freeX, freeY, grid.CellWidth, grid.CellHeight));
         }
     }
+
+    private MonitorInfo MonitorAtScreenPoint(int screenX, int screenY) =>
+        _monitors.FirstOrDefault(m => screenX >= m.Left && screenX < m.Left + m.Width && screenY >= m.Top && screenY < m.Top + m.Height) ?? Primary;
 
     // ---------------------------------------------------------------- fence actions
 
@@ -1289,6 +1322,8 @@ internal sealed class DesktopController
             opacity.Add($"{value * 100:0} %", () => EditFence(fence, current => current.Opacity = value), isChecked: Math.Abs(fence.Opacity - value) < 0.01);
         }
         NativeMenu sort = menu.AddSubmenu(Loc.SortBy);
+        sort.Add(Loc.ManualOrder, () => EditFence(fence, current => ItemsTab(current).Order = ItemOrder.Manual), isChecked: ItemsTab(fence).Order == ItemOrder.Manual);
+        sort.AddSeparator();
         foreach (var (order, name) in new[] { (ItemOrder.Name, Loc.ByName), (ItemOrder.Type, Loc.ByType), (ItemOrder.Modified, Loc.ByModified) })
         {
             sort.Add(name, () => EditFence(fence, current =>
@@ -1300,12 +1335,32 @@ internal sealed class DesktopController
         menu.Add(placement?.RolledUp == true ? Loc.RollDown : Loc.RollUp, () => ToggleRoll(fence));
         menu.Add(Loc.ExpandOnHover, () => EditFence(fence, current => current.ExpandOnHover = !current.ExpandOnHover), isChecked: fence.ExpandOnHover);
         menu.Add(Loc.KeepVisible, () => EditFence(fence, current => current.KeepVisibleOnQuickHide = !current.KeepVisibleOnQuickHide), isChecked: fence.KeepVisibleOnQuickHide);
+        if (_monitors.Count > 1)
+        {
+            NativeMenu monitors = menu.AddSubmenu(Loc.MoveToMonitor);
+            string currentMonitor = placement is not null ? MonitorSetup.Resolve(_monitors, placement.Monitor).Key : Primary.Key;
+            for (int index = 0; index < _monitors.Count; index++)
+            {
+                MonitorInfo targetMonitor = _monitors[index];
+                monitors.Add(Loc.MonitorName(index + 1, targetMonitor.Primary), () => MoveFenceToMonitor(fence, targetMonitor),
+                    isChecked: string.Equals(currentMonitor, targetMonitor.Key, StringComparison.OrdinalIgnoreCase));
+            }
+        }
         menu.AddSeparator();
         menu.Add(Loc.MatchCategoryLayouts, MatchCategoryLayouts, enabled: HasCategoryPair);
         menu.Add(Loc.DefaultFenceTitle + " …", NewFence);
         menu.Add(Loc.RemoveFence, () => RemoveFence(fence));
         menu.ShowAndRun(_diagnostic && DiagnosticMenuOwner != IntPtr.Zero ? DiagnosticMenuOwner : _messageWindow.Handle, x, y);
     }
+
+    private void MoveFenceToMonitor(Fence fence, MonitorInfo target) => Change(() =>
+    {
+        if (!Current.Fences.TryGetValue(fence.Id, out FencePlacement? current)) return;
+        FencePlacement moved = NewFencePlacement(target, current.Width, current.Height);
+        moved.RolledUp = current.RolledUp;
+        moved.ScrollRow = current.ScrollRow;
+        Current.Fences[fence.Id] = MonitorSetup.ClampFence(moved, target);
+    });
 
     // ---------------------------------------------------------------- tray menu
 
@@ -1316,7 +1371,7 @@ internal sealed class DesktopController
         using var menu = new NativeMenu();
         menu.Add(Loc.DefaultFenceTitle + " …", NewFence);
         menu.Add(Loc.OrganizeDesktop, OrganizeDesktop);
-        menu.Add(Loc.SeparateAppsAndGames, SeparateAppsAndGames);
+        menu.Add(Loc.SeparateAppsAndGames, () => SeparateAppsAndGames(enableAutoCategorize: true));
         menu.Add(Loc.MatchCategoryLayouts, MatchCategoryLayouts, enabled: HasCategoryPair);
         menu.Add(Loc.SortLoose, SortLoose, enabled: _layout.Rules.Count > 0);
         menu.Add(Loc.Rules, ShowRules);
@@ -1334,6 +1389,8 @@ internal sealed class DesktopController
         menu.Add(Loc.Undo, Undo, enabled: _history.CanUndo);
         menu.Add(Loc.Redo, Redo, enabled: _history.CanRedo);
         menu.Add(_hiddenAll ? Loc.ShowAll : Loc.HideAll, ToggleHideAll);
+        if (_layout.Settings.OledMode)
+            menu.Add(Loc.PauseOledFade, () => { _oledFadePaused = !_oledFadePaused; UpdatePresentation(wake: _oledFadePaused); }, isChecked: _oledFadePaused);
         menu.Add(Loc.Settings, ShowSettings);
         menu.AddSeparator();
         menu.Add(Loc.Exit, Exit);
@@ -1357,16 +1414,17 @@ internal sealed class DesktopController
 
     private void SortLoose() => Change(() => LayoutEditor.SortLooseItems(_layout, LooseItems(), DateTime.Now));
 
-    private void SeparateAppsAndGames()
+    private bool SeparateAppsAndGames(bool enableAutoCategorize = true)
     {
-        if (_snapshot is not { } snapshot) return;
+        if (_snapshot is not { } snapshot || !_layoutLoaded || _layoutUnavailable) return false;
         Change(() =>
         {
             LayoutEditor.SaveSnapshot(_layout, Loc.BeforeCategorizing, Current, DateTime.Now);
             var created = AppCategories.Organize(_layout, snapshot.Items, Loc.CategoryName, includeAssigned: true);
             PlaceCategoryFences(created, snapshot);
-            _layout.Settings.AutoCategorizeAppsAndGames = true;
+            if (enableAutoCategorize) _layout.Settings.AutoCategorizeAppsAndGames = true;
         });
+        return true;
     }
 
     private void PlaceCategoryFences(IReadOnlyList<Fence> created, DesktopSnapshot snapshot)
@@ -1401,7 +1459,8 @@ internal sealed class DesktopController
 
     public void MatchCategoryLayouts()
     {
-        if (!HasCategoryPair) return;
+        if (!_layoutLoaded) { _matchCategoryLayoutsPending = true; return; }
+        if (_layoutUnavailable || !HasCategoryPair) return;
         if (_snapshot is not { } snapshot) { _matchCategoryLayoutsPending = true; return; }
         if (ApplyMatchingCategoryLayout(snapshot, null))
         {
@@ -1465,7 +1524,7 @@ internal sealed class DesktopController
         if (_shuttingDown) return;
         TimeSpan idle = TimeSpan.Zero;
         if (!wake && !WindowsIdleTime.TryRead(out idle)) return;
-        int opacity = OledProtection.Opacity(_layout.Settings.OledMode, idle);
+        int opacity = OledProtection.Opacity(_layout.Settings.OledMode && !_oledFadePaused, idle, _layout.Settings.OledFadeSeconds, _layout.Settings.OledHideSeconds);
         if (opacity == _presentationOpacity) return;
         _presentationOpacity = opacity;
         Publish();
@@ -1487,18 +1546,50 @@ internal sealed class DesktopController
 
     private void ShowRules()
     {
-        var window = new RulesWindow(_layout, (rules, applyToNew) => Change(() =>
+        if (_layoutUnavailable)
+        {
+            _tray?.ShowBalloon(Loc.ProblemTitle, Loc.LayoutUnreadable, warning: true);
+            return;
+        }
+        if (_rulesWindow is not null)
+        {
+            if (_rulesWindow.WindowState == WindowState.Minimized) _rulesWindow.WindowState = WindowState.Normal;
+            _rulesWindow.Activate();
+            return;
+        }
+        var window = new RulesWindow(_layout, (rules, applyToNew, sortNow) => Change(() =>
         {
             _layout.Rules = rules;
             _layout.Settings.ApplyRulesToNewItems = applyToNew;
-        }), SortLoose);
+            if (sortNow) LayoutEditor.SortLooseItems(_layout, LooseItems(), DateTime.Now);
+        }));
+        window.Closed += (_, _) => _rulesWindow = null;
+        _rulesWindow = window;
         window.Show();
         window.Activate();
     }
 
     private void ShowSettings()
     {
-        var window = new SettingsWindow(_layout.Settings, settings => { Change(() => _layout.Settings = settings); UpdatePresentation(wake: true); }, SeparateAppsAndGames);
+        if (_layoutUnavailable)
+        {
+            _tray?.ShowBalloon(Loc.ProblemTitle, Loc.LayoutUnreadable, warning: true);
+            return;
+        }
+        if (_settingsWindow is not null)
+        {
+            if (_settingsWindow.WindowState == WindowState.Minimized) _settingsWindow.WindowState = WindowState.Normal;
+            _settingsWindow.Activate();
+            return;
+        }
+        var window = new SettingsWindow(_layout.Settings, settings =>
+        {
+            Change(() => _layout.Settings = settings);
+            if (!settings.OledMode) _oledFadePaused = false;
+            UpdatePresentation(wake: true);
+        }, () => SeparateAppsAndGames(enableAutoCategorize: false));
+        window.Closed += (_, _) => _settingsWindow = null;
+        _settingsWindow = window;
         window.Show();
         window.Activate();
     }

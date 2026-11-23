@@ -103,8 +103,8 @@ internal struct ShellEvent
 internal static class ShellProtocol
 {
     public const uint StateMagic = 0x4E414653;
-    // Version 9: Sequence is zero while a publication is written.
-    public const uint StateVersion = 9;
+    // Version 10: anonymous shared-memory handle and per-attachment token passed over a current-user named pipe.
+    public const uint StateVersion = 10;
     public const int MaxOwners = 4096;
     public const int MinHeaderHeight = 16;
     public const int MaxHeaderHeight = 160;
@@ -114,7 +114,8 @@ internal static class ShellProtocol
     public const int SequenceOffset = 8;
     public const int MaxFences = 64;
     public const int TitleLength = 64;
-    public const string StateMappingName = @"Local\Naxterra.NaxFolders.Shell.State";
+    public const string PipePrefix = "Naxterra.NaxFolders.Shell.Attach.";
+    public const string AttachMessage = "Naxterra.NaxFolders.Shell.Attach.v10";
     public const string StateChangedMessage = "Naxterra.NaxFolders.Shell.StateChanged";
     public const string DetachMessage = "Naxterra.NaxFolders.Shell.Detach";
     public const string QueryPaintMessage = "Naxterra.NaxFolders.Shell.QueryPaint";

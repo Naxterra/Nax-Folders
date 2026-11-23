@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -55,6 +54,7 @@ internal static class DesktopDragSelfTest
             string scratch = Path.Combine(folder, "test-layout.json");
             File.WriteAllText(scratch, LayoutJson.Serialize(layout));
             var controller = new DesktopController(new LayoutStore(scratch), diagnostic: true);
+            SharedState ReadState() => controller.DiagnosticBridge.ReadPublishedState();
             using var worker = new ShellWorker();
             var icons = new DesktopIcons();
             DesktopSnapshot? original = null;
@@ -80,7 +80,8 @@ internal static class DesktopDragSelfTest
             {
                 if (x is < short.MinValue or > short.MaxValue || y is < short.MinValue or > short.MaxValue) throw new InvalidOperationException("Test coordinate is outside the diagnostic range.");
                 long packed = (ushort)x | ((long)(ushort)y << 16);
-                if (SendMessageTimeout(list, command, new IntPtr(operation | (index << 8)), new IntPtr(packed), 2, 3000, out IntPtr reply) == IntPtr.Zero || reply == IntPtr.Zero)
+                if (controller.DiagnosticBridge.Send(command, operation | (index << 8), new IntPtr(packed), 3000,
+                    out IntPtr reply, packed: true) == IntPtr.Zero || reply == IntPtr.Zero)
                     throw new InvalidOperationException($"Native diagnostic command {operation} was not accepted.");
             }
             async Task<Profile> ReadProfile()
@@ -156,7 +157,7 @@ internal static class DesktopDragSelfTest
                     while (!probeCancellation.IsCancellationRequested)
                     {
                         long start = Stopwatch.GetTimestamp();
-                        if (SendMessageTimeout(list, command, new IntPtr(6), IntPtr.Zero, 2, 3000, out IntPtr pong) == IntPtr.Zero || pong != new IntPtr(1))
+                        if (controller.DiagnosticBridge.Send(command, 6, IntPtr.Zero, 3000, out IntPtr pong, packed: true) == IntPtr.Zero || pong != new IntPtr(1))
                             throw new InvalidOperationException("Explorer stopped answering during post-drop sync.");
                         responsiveness.Add(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
                         await Task.Delay(10);
@@ -173,17 +174,6 @@ internal static class DesktopDragSelfTest
                 int tailBackgrounds = profile.Values[16].X - settled.Values[16].X;
                 if (tailUploads != 0 || tailBackgrounds != 0 || profile.Values[16].Y != 0)
                     throw new InvalidOperationException($"{name}: post-drop tail still wrote icons/backgrounds ({tailUploads}/{tailBackgrounds}), backdrop error={profile.Values[16].Y}.");
-                if (profile.Values.Count > 19)
-                {
-                    using var explorer = Process.GetProcessesByName("explorer").Single();
-                    var modules = explorer.Modules.Cast<ProcessModule>().ToArray();
-                    File.WriteAllLines(Path.Combine(folder, "paint-stack.txt"), profile.Values.Skip(19).Select(p =>
-                    {
-                        long address = unchecked((long)(((ulong)(uint)p.Y << 32) | (uint)p.X));
-                        ProcessModule? module = modules.FirstOrDefault(m => address >= m.BaseAddress.ToInt64() && address - m.BaseAddress.ToInt64() < m.ModuleMemorySize);
-                        return module is null ? address.ToString("X") : $"{module.FileName}+0x{address - module.BaseAddress.ToInt64():X}";
-                    }));
-                }
                 SharedFence actual = ReadState().Fences[index];
                 if (actual.ScrollRow != fence.ScrollRow)
                     throw new InvalidOperationException($"{name}: moving the fence changed its visible page from {fence.ScrollRow} to {actual.ScrollRow}.");
@@ -505,17 +495,6 @@ internal static class DesktopDragSelfTest
         return app.Run();
     }
 
-    private static SharedState ReadState()
-    {
-        using var map = MemoryMappedFile.OpenExisting(ShellProtocol.StateMappingName);
-        using var view = map.CreateViewAccessor(0, ShellProtocol.StateSize, MemoryMappedFileAccess.Read);
-        byte[] bytes = new byte[ShellProtocol.StateSize]; view.ReadArray(0, bytes, 0, bytes.Length);
-        IntPtr buffer = Marshal.AllocHGlobal(bytes.Length);
-        try { Marshal.Copy(bytes, 0, buffer, bytes.Length); return Marshal.PtrToStructure<SharedState>(buffer); }
-        finally { Marshal.FreeHGlobal(buffer); }
-    }
-
-    [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] private static extern bool EndMenu();
 }

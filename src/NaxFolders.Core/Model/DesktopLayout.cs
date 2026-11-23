@@ -32,6 +32,8 @@ public sealed class LayoutSettings
     public bool ApplyRulesToNewItems { get; set; } = true;
     public bool AutoCategorizeAppsAndGames { get; set; } = true;
     public bool OledMode { get; set; } = true;
+    public int OledFadeSeconds { get; set; } = 60;
+    public int OledHideSeconds { get; set; } = 90;
 }
 
 public enum TabKind

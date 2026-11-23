@@ -42,6 +42,7 @@ namespace
     constexpr UINT_PTR NoticeTimer = 0x4E414E;
     constexpr UINT_PTR DetachTimer = 0x4E414F;
     constexpr UINT_PTR ControllerTimer = 0x4E4150;
+    constexpr UINT_PTR StateRetryTimer = 0x4E4151;
     constexpr int EdgeSize = 6;
     constexpr int CornerSize = 14;
     constexpr int MinWidth = 120;
@@ -54,9 +55,11 @@ namespace
     HWND g_defView;
     bool g_attached;
     bool g_attaching;
-    // The controller that asked the module to detach. Only that controller is refused; a new one may attach again.
-    DWORD g_detachedForController;
-    long long g_detachedForWindow;
+    DWORD g_controllerPid;
+    HWND g_controllerWindow;
+    WPARAM g_token;
+    const SharedState* g_publication;
+    struct ControllerWatch { HWND List; WPARAM Token; } g_watch;
     // Shell calls on the desktop's folder view can pump messages. A detach that arrives meanwhile waits until they return,
     // so no caller continues with a released view or a freed icon surface.
     int g_shellCallDepth;
@@ -123,10 +126,7 @@ namespace
     int g_paintBatchDepth;
     bool g_paintDeferred;
     bool g_batchMoves;
-    void* g_paintStack[32];
-    USHORT g_paintStackCount;
     UINT g_currentListMessage;
-    UINT g_stackListMessage;
     LONGLONG g_lastFrame;
     bool g_framePending;
     bool g_forceFrame;
@@ -155,10 +155,10 @@ namespace
         // After a detach the subclass is gone; a timer armed now would leave g_framePosted set for the next attachment.
         if (g_framePosted || g_detached) return;
         g_framePosted = true;
-        if (!PostMessageW(g_list, FlushFrameMessage(), 0, 0)) g_framePosted = false;
+        if (!PostMessageW(g_list, FlushFrameMessage(), g_token, 0)) g_framePosted = false;
         else SetTimer(g_list, FlushFrameTimer, 300, nullptr);
     }
-    bool DetachMustWait() { return g_shellCallDepth > 0 || g_renderBusy; }
+    bool DetachMustWait() { return g_shellCallDepth > 0 || g_renderBusy || g_committing; }
     bool StartPaintBatch(bool positions = false);
     void FinishPaintBatch();
     void EndPaintBatch();
@@ -197,8 +197,9 @@ namespace
 
     HWND Controller()
     {
-        HWND target = reinterpret_cast<HWND>(static_cast<LONG_PTR>(g_state.ControllerWindow));
-        return target && IsWindow(target) ? target : nullptr;
+        DWORD owner = 0;
+        return g_controllerWindow && GetWindowThreadProcessId(g_controllerWindow, &owner) && owner == g_controllerPid
+            ? g_controllerWindow : nullptr;
     }
 
     // Returns false when Nax-Folders did not take the event in time.
@@ -210,16 +211,16 @@ namespace
         // dialog it shows next; without that, its menu would not close when clicking elsewhere.
         if (kind == EventKind::HeaderMenu || kind == EventKind::HeaderDoubleClick || kind == EventKind::RectangleDrawn || kind == EventKind::DesktopDoubleClick)
         {
-            AllowSetForegroundWindow(g_state.ControllerProcessId);
+            AllowSetForegroundWindow(g_controllerPid);
         }
         ShellEvent event = { static_cast<int>(kind), fence, rect.left, rect.top, rect.right, rect.bottom, screen.x, screen.y };
         std::vector<BYTE> buffer(sizeof(event) + points.size() * sizeof(POINT));
         memcpy(buffer.data(), &event, sizeof(event));
         if (!points.empty()) memcpy(buffer.data() + sizeof(event), points.data(), points.size() * sizeof(POINT));
-        COPYDATASTRUCT data = { static_cast<ULONG_PTR>(kind), static_cast<DWORD>(buffer.size()), buffer.data() };
+        COPYDATASTRUCT data = { g_token, static_cast<DWORD>(buffer.size()), buffer.data() };
         DWORD_PTR result = 0;
         // Nax-Folders copies the event and returns at once; a hung Nax-Folders must not hold up the desktop.
-        return SendMessageTimeoutW(target, WM_COPYDATA, reinterpret_cast<WPARAM>(g_list), reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG, timeout, &result) != 0;
+        return SendMessageTimeoutW(target, WM_COPYDATA, reinterpret_cast<WPARAM>(g_list), reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG, timeout, &result) && result;
     }
 
     void SendEvent(EventKind kind) { SendEvent(kind, -1, RECT{}, POINT{}); }
@@ -227,7 +228,7 @@ namespace
     void PostDrag(WPARAM what, int sequence)
     {
         LPARAM tagged = static_cast<LPARAM>((static_cast<unsigned long long>(g_instanceId) << 32) | static_cast<unsigned int>(sequence));
-        if (HWND target = Controller()) PostMessageW(target, g_dragMessage, what, tagged);
+        if (HWND target = Controller()) PostMessageW(target, g_dragMessage, (g_token & ~WPARAM{0xFFFF}) | what, tagged);
     }
 
     // Fence moves and scroll positions that Nax-Folders did not take in time. They are sent again, and newer fence states
@@ -277,7 +278,7 @@ namespace
             g_notices.erase(g_notices.begin());
         }
         KillTimer(g_list, NoticeTimer);
-        if (g_stateDeferred) { g_stateDeferred = false; PostMessageW(g_list, g_stateMessage, 0, 0); }
+        if (g_stateDeferred) { g_stateDeferred = false; PostMessageW(g_list, g_stateMessage, g_token, 0); }
     }
 
     // The positions of the selected icons, which are the dragged ones during and right after a drag. Returns false when
@@ -359,22 +360,14 @@ namespace
 
     bool ReadState()
     {
-        HANDLE mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, StateMappingName);
-        if (!mapping) return false;
-        bool ok = false;
-        if (auto view = static_cast<const SharedState*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(SharedState))))
-        {
-            auto copy = std::make_unique<SharedState>();
-            if (CopyPublishedState(view, *copy) && copy->Magic == StateMagic && copy->Version == StateVersion)
-            {
-                NormalizeState(*copy);
-                g_state = *copy;
-                ok = true;
-            }
-            UnmapViewOfFile(view);
-        }
-        CloseHandle(mapping);
-        return ok;
+        if (!g_publication) return false;
+        auto copy = std::make_unique<SharedState>();
+        if (!CopyPublishedState(g_publication, *copy) || copy->Magic != StateMagic || copy->Version != StateVersion ||
+            copy->ControllerProcessId != g_controllerPid || copy->ControllerWindow != reinterpret_cast<LONG_PTR>(g_controllerWindow))
+            return false;
+        NormalizeState(*copy);
+        g_state = *copy;
+        return true;
     }
 
     unsigned long long PresentationStamp(const SharedState& state)
@@ -427,10 +420,10 @@ namespace
     }
 
     // GDI text has no alpha, so it is drawn white on black into a buffer whose coverage becomes the alpha channel.
-    void DrawTitle(HDC dc, const RECT& rect, const wchar_t* text, unsigned int argb)
+    void DrawTitle(HDC dc, const RECT& rect, const wchar_t* text, unsigned int argb, int margin = 6, UINT flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
     {
         int width = rect.right - rect.left, height = rect.bottom - rect.top;
-        if (width <= 8 || height <= 0 || !text[0]) return;
+        if (width <= 2 * margin || height <= 0 || !text[0]) return;
         BITMAPINFO info = {};
         info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         info.bmiHeader.biWidth = width;
@@ -445,8 +438,8 @@ namespace
         HGDIOBJ oldFont = SelectObject(memory, TitleFont());
         SetBkMode(memory, TRANSPARENT);
         SetTextColor(memory, RGB(255, 255, 255));
-        RECT local = { 6, 0, width - 6, height };
-        DrawTextW(memory, text, -1, &local, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        RECT local = { margin, 0, width - margin, height };
+        DrawTextW(memory, text, -1, &local, flags);
         BYTE red = (argb >> 16) & 0xFF, green = (argb >> 8) & 0xFF, blue = argb & 0xFF, opacity = argb >> 24;
         auto pixel = static_cast<DWORD*>(bits);
         for (int i = 0; i < width * height; i++)
@@ -492,6 +485,44 @@ namespace
         DeleteObject(bitmap);
     }
 
+    // Clips to a rounded rectangle and draws a 1 px translucent border with premultiplied ARGB alpha.
+    void DrawRoundedBorder(HDC dc, const RECT& rect, int diameter, unsigned int argb)
+    {
+        if ((argb >> 24) == 0 || rect.right - rect.left < 4 || rect.bottom - rect.top < 4) return;
+        HRGN outer = CreateRoundRectRgn(rect.left, rect.top, rect.right + 1, rect.bottom + 1, diameter, diameter);
+        HRGN inner = CreateRoundRectRgn(rect.left + 1, rect.top + 1, rect.right, rect.bottom, max(2, diameter - 2), max(2, diameter - 2));
+        if (outer && inner)
+        {
+            CombineRgn(outer, outer, inner, RGN_DIFF);
+            int saved = SaveDC(dc);
+            ExtSelectClipRgn(dc, outer, RGN_AND);
+            FillArgb(dc, rect, argb);
+            RestoreDC(dc, saved);
+        }
+        if (outer) DeleteObject(outer);
+        if (inner) DeleteObject(inner);
+    }
+
+    void DrawHeaderChevron(HDC dc, const RECT& header, bool rolledUp, unsigned int textArgb)
+    {
+        int height = header.bottom - header.top;
+        int width = header.right - header.left;
+        if (width < 48 || height < 14) return;
+        unsigned int chevronArgb = (textArgb & 0xFFFFFF) | ((((textArgb >> 24) * 140) / 255) << 24);
+        int chevronWidth = max(14, min(height, 24));
+        RECT box = { header.right - chevronWidth - 4, header.top, header.right - 4, header.bottom };
+        DrawTitle(dc, box, rolledUp ? L"\u25B8" : L"\u25BE", chevronArgb, 0, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    RECT TitleRectForHeader(const RECT& header)
+    {
+        int width = header.right - header.left;
+        int height = header.bottom - header.top;
+        if (width < 48 || height < 14) return header;
+        int reserve = max(14, min(height, 24)) + 4;
+        return { header.left + reserve, header.top, header.right - reserve, header.bottom };
+    }
+
     void PaintFences(HDC dc)
     {
         if (g_state.PresentationOpacity == 0) return;
@@ -502,15 +533,24 @@ namespace
             if (!IsShown(fence)) continue;
             if (g_previewActive && i == g_dragFence) continue;
             RECT header = HeaderRect(fence);
-            RECT shown = IsRolled(fence) ? header : FullRect(fence);
+            bool rolled = IsRolled(fence);
+            RECT shown = rolled ? header : FullRect(fence);
+            int diameter = min(12, min(shown.right - shown.left, shown.bottom - shown.top) / 2);
+            int saved = SaveDC(dc);
+            HRGN clip = diameter >= 4 ? CreateRoundRectRgn(shown.left, shown.top, shown.right + 1, shown.bottom + 1, diameter, diameter) : nullptr;
+            if (clip) ExtSelectClipRgn(dc, clip, RGN_AND);
             FillArgb(dc, shown, faded(fence.BodyArgb));
             FillArgb(dc, header, faded(fence.HeaderArgb));
-            DrawTitle(dc, header, fence.Title, faded(fence.TextArgb));
-            if (!IsRolled(fence) && MaximumScrollRow(fence) > 0)
+            DrawTitle(dc, TitleRectForHeader(header), fence.Title, faded(fence.TextArgb));
+            DrawHeaderChevron(dc, header, rolled, faded(fence.TextArgb));
+            if (!rolled && MaximumScrollRow(fence) > 0)
             {
                 FillArgb(dc, ScrollTrack(fence, g_state.HeaderHeight), faded(0x30000000));
                 FillArgb(dc, ScrollThumb(fence, g_state.HeaderHeight), faded(0x90A0A8B0));
             }
+            RestoreDC(dc, saved);
+            if (clip) DeleteObject(clip);
+            DrawRoundedBorder(dc, shown, max(2, diameter), faded(0x28FFFFFF));
         }
     }
 
@@ -775,7 +815,7 @@ namespace
         return fence >= 0 && SendEvent(EventKind::HeaderMenu, fence, FullRect(g_state.Fences[fence]), ToScreen(point));
     }
 
-    void Detach(bool requested);
+    void Detach();
     IFolderView* DesktopFolderView();
 
     std::string ItemIdentity(int index, IFolderView* view)
@@ -819,6 +859,10 @@ namespace
             // Item/position/layout messages invalidate this cache. Re-querying owner-data geometry during every paint
             // can invalidate Explorer's list again and keep it repainting after the fence has already stopped moving.
             g_itemLayoutReusable = ready;
+            if (ready)
+            {
+                for (const RECT& uncovered : g_icons.TakeUncoveredRects()) InvalidateRect(g_list, &uncovered, FALSE);
+            }
         }
         catch (...) { g_icons.Reset(); }
         if (view) view->Release();
@@ -826,10 +870,11 @@ namespace
         return ready;
     }
 
-    VOID CALLBACK ControllerEnded(PVOID, BOOLEAN)
+    VOID CALLBACK ControllerEnded(PVOID context, BOOLEAN)
     {
         // Runs on a thread pool thread; the list window's own thread does the detaching.
-        if (g_list) PostMessageW(g_list, g_detachMessage, 0, 0);
+        const auto& watch = *static_cast<const ControllerWatch*>(context);
+        PostMessageW(watch.List, g_detachMessage, watch.Token, 0);
     }
 
     LRESULT CALLBACK DefViewProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR)
@@ -848,7 +893,7 @@ namespace
                 if ((change->uChanged & LVIF_STATE) && (change->uNewState & LVIS_FOCUSED) && !(change->uOldState & LVIS_FOCUSED))
                 {
                     auto key = g_itemKeys.find(change->iItem);
-                    if (key != g_itemKeys.end()) PostMessageW(g_list, RevealItemMessage(), static_cast<WPARAM>(key->second), 0);
+                    if (key != g_itemKeys.end()) PostMessageW(g_list, RevealItemMessage(), g_token, static_cast<LPARAM>(key->second));
                 }
             }
             if (header->hwndFrom == g_list && header->code == NM_CUSTOMDRAW)
@@ -894,8 +939,6 @@ namespace
                             return result | CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
                         }
                     }
-                    if (g_state.DiagnosticMode && g_drag == DragMode::None && !g_committing && g_profile.Paint.Count > 2 && !g_paintStackCount)
-                    { g_paintStackCount = CaptureStackBackTrace(0, 32, g_paintStack, nullptr); g_stackListMessage = g_currentListMessage; }
                     g_paintStarted = g_drag != DragMode::None || g_committing || g_state.DiagnosticMode ? Ticks() : 0;
                     g_beginFrames++;
                     g_capturing = false;
@@ -1087,15 +1130,24 @@ namespace
         const SharedFence& fence = g_state.Fences[g_dragFence];
         RECT local = { 0, 0, width, height };
         RECT header = { 0, 0, width, min(height, g_state.HeaderHeight) };
-        CopyArgb(memory, fence.RolledUp ? header : local, fence.BodyArgb);
+        RECT shown = fence.RolledUp ? header : local;
+        int diameter = min(12, min(shown.right - shown.left, shown.bottom - shown.top) / 2);
+        int saved = SaveDC(memory);
+        HRGN clip = diameter >= 4 ? CreateRoundRectRgn(shown.left, shown.top, shown.right + 1, shown.bottom + 1, diameter, diameter) : nullptr;
+        if (clip) ExtSelectClipRgn(memory, clip, RGN_AND);
+        CopyArgb(memory, shown, fence.BodyArgb);
         FillArgb(memory, header, fence.HeaderArgb);
-        DrawTitle(memory, header, fence.Title, fence.TextArgb);
+        DrawTitle(memory, TitleRectForHeader(header), fence.Title, fence.TextArgb);
+        DrawHeaderChevron(memory, header, fence.RolledUp != 0, fence.TextArgb);
         if (g_dragIcons && !fence.RolledUp)
         {
             BLENDFUNCTION iconBlend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
             AlphaBlend(memory, 0, 0, min(width, g_dragIcons->Width), min(height, g_dragIcons->Height), g_dragIcons->Dc, 0, 0,
                 min(width, g_dragIcons->Width), min(height, g_dragIcons->Height), iconBlend);
         }
+        RestoreDC(memory, saved);
+        if (clip) DeleteObject(clip);
+        DrawRoundedBorder(memory, shown, max(2, diameter), 0x28FFFFFF);
         POINT position = ToScreen(POINT{ client.left, client.top });
         SIZE size = { width, height };
         POINT source = {};
@@ -1369,14 +1421,15 @@ namespace
     bool ScrollFence(int fence, int row)
     {
         if (fence < 0 || fence >= g_state.Count || g_drag != DragMode::None || g_iconDragging) return false;
-        auto& current = g_state.Fences[fence];
-        if (!IsShown(current) || IsRolled(current)) return false;
+        ShellCall transaction;
+        if (!IsShown(g_state.Fences[fence]) || IsRolled(g_state.Fences[fence])) return false;
+        auto current = g_state.Fences[fence];
         row = (std::clamp)(row, 0, MaximumScrollRow(current));
         if (row == current.ScrollRow) return true;
         int previous = current.ScrollRow;
-        current.ScrollRow = row;
-        try { if (!PositionViewport(fence)) { current.ScrollRow = previous; return false; } }
-        catch (...) { current.ScrollRow = previous; QueueFrame(); return false; }
+        g_state.Fences[fence].ScrollRow = row;
+        try { if (!PositionViewport(fence)) { g_state.Fences[fence].ScrollRow = previous; return false; } }
+        catch (...) { g_state.Fences[fence].ScrollRow = previous; QueueFrame(); return false; }
         UpdateDesktopBackdrop();
         SendPositionsSnapshot();
         Notify(EventKind::ScrollChanged, fence, RECT{row, static_cast<LONG>(g_instanceId), 0, 0});
@@ -1395,7 +1448,7 @@ namespace
         g_wheelRemainder %= WHEEL_DELTA;
         UINT lines = 3;
         SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
-        int rows = lines == WHEEL_PAGESCROLL ? g_state.Fences[fence].VisibleRows : static_cast<int>((std::min)(lines, 100U));
+        int rows = lines == WHEEL_PAGESCROLL ? g_state.Fences[fence].VisibleRows : (std::max)(1, static_cast<int>((std::min)(lines, 100U)));
         if (notches) ScrollFence(fence, g_state.Fences[fence].ScrollRow - notches * rows);
         return true;
     }
@@ -1458,7 +1511,7 @@ namespace
             // Press/release or an edge-snapped no-op never replaced any desktop pixels.
             if (GetCapture() == g_list) ReleaseCapture();
             g_dragIcons.reset(); g_dragFence = -1;
-            if (g_stateDeferred) PostMessageW(g_list, g_stateMessage, 0, 0);
+            if (g_stateDeferred) PostMessageW(g_list, g_stateMessage, g_token, 0);
             g_stateDeferred = false;
             return;
         }
@@ -1495,7 +1548,7 @@ namespace
             {
                 PaintTransitionFrame();
             }
-            if (g_stateDeferred) PostMessageW(g_list, g_stateMessage, 0, 0);
+            if (g_stateDeferred) PostMessageW(g_list, g_stateMessage, g_token, 0);
             g_stateDeferred = false;
             return;
         }
@@ -1537,7 +1590,7 @@ namespace
         g_profile.NotifyUs = Microseconds(Ticks() - notification);
         // A publication that arrived during the drag is read now, unless the move still has to reach Nax-Folders; then
         // RetryNotices reads it once Nax-Folders has the move.
-        if (g_stateDeferred && g_notices.empty()) { g_stateDeferred = false; PostMessageW(g_list, g_stateMessage, 0, 0); }
+        if (g_stateDeferred && g_notices.empty()) { g_stateDeferred = false; PostMessageW(g_list, g_stateMessage, g_token, 0); }
     }
 
     // The same rounding as Math.Round in Nax-Folders (halves to the even number), so both sides snap to the same line.
@@ -1619,8 +1672,6 @@ namespace
     {
         g_profile = {};
         g_observedFrames = 0; g_iconUploads = 0; g_backgroundAtDragStart = g_backdrop.Updates;
-        g_paintStackCount = 0;
-        g_stackListMessage = 0;
         Measure measured{g_profile.Begin};
         if (!g_paintBatchDepth && (g_needsWakePaint || g_framePosted || g_forceFrame || !g_itemLayoutReusable))
         {
@@ -1674,8 +1725,8 @@ namespace
 
     LPCWSTR CursorFor(int edges)
     {
-        if ((edges & (EdgeRight | EdgeBottom)) == (EdgeRight | EdgeBottom)) return IDC_SIZENWSE;
-        if ((edges & (EdgeLeft | EdgeBottom)) == (EdgeLeft | EdgeBottom)) return IDC_SIZENESW;
+        if ((edges & (EdgeRight | EdgeBottom)) == (EdgeRight | EdgeBottom) || (edges & (EdgeLeft | EdgeTop)) == (EdgeLeft | EdgeTop)) return IDC_SIZENWSE;
+        if ((edges & (EdgeLeft | EdgeBottom)) == (EdgeLeft | EdgeBottom) || (edges & (EdgeRight | EdgeTop)) == (EdgeRight | EdgeTop)) return IDC_SIZENESW;
         if (edges & (EdgeLeft | EdgeRight)) return IDC_SIZEWE;
         return IDC_SIZENS;
     }
@@ -1730,19 +1781,20 @@ namespace
         static const UINT diagnosticDrag = RegisterWindowMessageW(DiagnosticDragMessage);
         static const UINT paintBatch = RegisterWindowMessageW(PaintBatchMessage);
         static const UINT snapshot = RegisterWindowMessageW(SnapshotMessage);
-        if (message == RevealItemMessage()) { RevealItem(static_cast<unsigned long long>(wParam)); return 0; }
+        if (message == RevealItemMessage()) { if (wParam == g_token) RevealItem(static_cast<unsigned long long>(lParam)); return 0; }
         if (message == FlushFrameMessage())
         {
+            if (wParam != g_token) return 0;
             if (!g_framePosted) return 1;
             g_framePosted = false; KillTimer(hwnd, FlushFrameTimer); g_forceFrame = true;
             InvalidateRect(hwnd, nullptr, FALSE);
             if (g_previewRetiring) PaintTransitionFrame();
             return 1;
         }
-        if (message == snapshot) return wParam == g_state.ControllerProcessId && SendPositionsSnapshot(static_cast<int>(lParam)) ? 1 : 0;
+        if (message == snapshot) return wParam == g_token && SendPositionsSnapshot(static_cast<int>(lParam)) ? 1 : 0;
         if (message == paintBatch)
         {
-            if (wParam != g_state.ControllerProcessId) return -1;
+            if (wParam != g_token) return -1;
             if (!g_layered) return -2;
             if (lParam == 1 || lParam == 2)
             {
@@ -1783,8 +1835,8 @@ namespace
         if (message == diagnosticDrag)
         {
             // This API exists only for an explicitly opted-in, isolated diagnostic controller. It never injects input.
-            if (!g_state.DiagnosticMode) return 0;
-            int operation = static_cast<int>(wParam & 255), fence = static_cast<int>(wParam >> 8);
+            if (!g_state.DiagnosticMode || (wParam & ~WPARAM{0xFFFF}) != (g_token & ~WPARAM{0xFFFF})) return 0;
+            int operation = static_cast<int>(wParam & 255), fence = static_cast<int>((wParam >> 8) & 255);
             POINT point = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
             if (operation == 1)
             {
@@ -1812,16 +1864,11 @@ namespace
                     {g_profile.Paint.Count, g_profile.Paint.MaxUs}, {g_profile.Identities, g_profile.Commit.MaxUs},
                     {g_profile.MaxPreviewGapUs, g_icons.LastFailure}, {g_profile.EnumerateUs, g_profile.PositionUs}, {g_profile.MovedItems, g_profile.NotifyUs},
                     {g_previewError, windowRect.right - windowRect.left}, {windowRect.bottom - windowRect.top, IsIconic(g_ghost)},
-                    {g_profile.Batches, g_profile.SuppressedPaints}, {static_cast<LONG>(g_stackListMessage), static_cast<LONG>(g_stateMessage)},
+                    {g_profile.Batches, g_profile.SuppressedPaints}, {0, static_cast<LONG>(g_stateMessage)},
                     {g_profile.Replay.Count, g_profile.Replay.TotalUs}, {g_profile.Replay.MaxUs, g_profile.DirectReplays},
                     {g_profile.NestedPaints, g_profile.MaxDrawDepth}, {g_observedFrames, g_iconUploads},
                     {g_backdrop.Updates - g_backgroundAtDragStart, g_backdrop.Error},
                     {g_previewRetired, g_previewRetireTimeouts}, {g_previewRetireBlocked, g_previewRetireAttempts}};
-                for (USHORT i = 0; i < g_paintStackCount; i++)
-                {
-                    ULONG_PTR address = reinterpret_cast<ULONG_PTR>(g_paintStack[i]);
-                    metrics.push_back(POINT{static_cast<LONG>(address), static_cast<LONG>(address >> 32)});
-                }
                 SendEvent(EventKind::DragProfile, g_dragFence, g_dragRect, POINT{static_cast<LONG>(ghost), static_cast<LONG>(ghost >> 32)}, metrics);
             }
             else return 0;
@@ -1829,12 +1876,19 @@ namespace
         }
         if (message == queryPaint)
         {
+            if (wParam != g_token) return 0;
             RECT counts = { g_beginFrames, g_endFrames, g_bufferedFrames, g_lastDrawResult };
             SendEvent(EventKind::PaintStatus, (g_layered ? 1 : 0) | (g_state.Count << 1), counts, POINT{g_icons.LastFailure, g_identityFailure});
             return 1;
         }
         if (message == g_stateMessage)
         {
+            if (wParam != g_token) return 0;
+            if (g_committing || g_shellCallDepth || g_scrollFence >= 0 || g_renderBusy)
+            {
+                SetTimer(hwnd, StateRetryTimer, 50, nullptr);
+                return 1;
+            }
             // A publication made before Nax-Folders has a pending fence move or scroll would put the fence back.
             if (g_drag != DragMode::None || !g_notices.empty()) { g_stateDeferred = true; return 1; }
             auto previousStamp = PresentationStamp(g_state);
@@ -1860,6 +1914,7 @@ namespace
         }
         if (message == g_detachMessage)
         {
+            if (wParam != g_token) return 0;
             // Inside a shell call or a paint that pumps messages, detaching now would release the folder view or free the
             // icon surface under the caller. The detach then runs from a timer once those calls have returned.
             if (DetachMustWait())
@@ -1868,7 +1923,7 @@ namespace
                 SetTimer(hwnd, DetachTimer, 50, nullptr);
                 return 1;
             }
-            Detach(true);
+            Detach();
             return 1;
         }
         POINT point = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
@@ -2114,14 +2169,20 @@ namespace
                     KillTimer(hwnd, DetachTimer);
                     bool pending = g_detachPending;
                     g_detachPending = false;
-                    if (pending) Detach(true);
+                    if (pending) Detach();
                 }
                 return 0;
             }
             if (wParam == ControllerTimer)
             {
                 // Used only when the wait for the controller's end could not be registered.
-                if (g_controllerProcess && WaitForSingleObject(g_controllerProcess, 0) == WAIT_OBJECT_0) PostMessageW(hwnd, g_detachMessage, 0, 0);
+                if (g_controllerProcess && WaitForSingleObject(g_controllerProcess, 0) == WAIT_OBJECT_0) PostMessageW(hwnd, g_detachMessage, g_token, 0);
+                return 0;
+            }
+            if (wParam == StateRetryTimer)
+            {
+                KillTimer(hwnd, StateRetryTimer);
+                PostMessageW(hwnd, g_stateMessage, g_token, 0);
                 return 0;
             }
 
@@ -2129,7 +2190,7 @@ namespace
         case WM_NCDESTROY:
             // The desktop list goes away while Explorer keeps running. Nax-Folders did not ask for this, so it may attach
             // the module again to the new list.
-            Detach(false);
+            Detach();
             break;
         }
         if (message == LVM_SETITEMCOUNT || message == LVM_INSERTITEMW || message == LVM_INSERTITEMA || message == LVM_DELETEITEM ||
@@ -2141,22 +2202,17 @@ namespace
         return DefSubclassProc(hwnd, message, wParam, lParam);
     }
 
-    // requested: Nax-Folders asked for it or ended. Only then is the same controller refused when it tries to attach again.
-    void Detach(bool requested)
+    void Detach()
     {
         if (!g_attached) return;
         g_detachPending = false;
         KillTimer(g_list, DetachTimer);
         KillTimer(g_list, NoticeTimer); g_notices.clear(); g_stateDeferred = false;
         KillTimer(g_list, ControllerTimer);
+        KillTimer(g_list, StateRetryTimer);
         FinishPaintBatch();
         KillTimer(g_list, FrameTimer); g_framePending = false; g_lastFrame = 0; g_forceFrame = true;
         KillTimer(g_list, FlushFrameTimer); g_framePosted = false;
-        if (requested)
-        {
-            g_detachedForController = g_state.ControllerProcessId;
-            g_detachedForWindow = g_state.ControllerWindow;
-        }
         if (g_drag != DragMode::None) EndDrag(false);
         g_scrollFence = -1; g_wheelFence = -1; g_wheelRemainder = 0;
         if (GetCapture() == g_list) ReleaseCapture();
@@ -2189,15 +2245,23 @@ namespace
         RemoveWindowSubclass(g_list, ListProc, SubclassId);
         g_attached = false;
         g_icons.Reset();
+        if (g_font) DeleteObject(g_font);
+        g_font = nullptr;
         g_itemKeys.clear();
         if (g_folderView) g_folderView->Release();
         g_folderView = nullptr;
-        if (g_controllerWait) UnregisterWaitEx(g_controllerWait, nullptr);
+        // The callback only posts a message, so waiting here cannot reenter the list thread.
+        if (g_controllerWait) UnregisterWaitEx(g_controllerWait, INVALID_HANDLE_VALUE);
         g_controllerWait = nullptr;
         if (g_controllerProcess) CloseHandle(g_controllerProcess);
         g_controllerProcess = nullptr;
         g_detached = true;
         SendEvent(EventKind::Detached);
+        if (g_publication) UnmapViewOfFile(g_publication);
+        g_publication = nullptr;
+        g_controllerWindow = nullptr;
+        g_controllerPid = 0;
+        g_token = 0;
     }
 
     template<typename Work>
@@ -2209,10 +2273,68 @@ namespace
         work();
     }
 
-    void Attach()
+    struct AttachmentReply
+    {
+        HANDLE Mapping;
+        HWND Window;
+        WPARAM Token;
+    };
+    static_assert(sizeof(AttachmentReply) == 24);
+
+    HANDLE OpenController(DWORD& pid, AttachmentReply& reply)
+    {
+        // The hook's own loaded image determines the channel. No window message supplies a pipe name.
+        std::wstring file(MAX_PATH, L'\0');
+        DWORD length = 0;
+        for (;;)
+        {
+            length = GetModuleFileNameW(g_instance, file.data(), static_cast<DWORD>(file.size()));
+            if (length < file.size()) break;
+            if (file.size() >= 32768) return nullptr;
+            file.resize((std::min)(file.size() * 2, size_t{32768}));
+        }
+        if (length < 45 || wcscmp(file.data() + length - 4, L".dll")) return nullptr;
+        const wchar_t* channel = file.data() + length - 44;
+        if (channel[-1] != L'-' || wcsspn(channel, L"0123456789abcdefABCDEF") != 40) return nullptr;
+        wchar_t controller[9] = {};
+        wmemcpy(controller, channel, 8);
+        pid = wcstoul(controller, nullptr, 16);
+        if (!pid) return nullptr;
+        std::wstring name = L"\\\\.\\pipe\\Naxterra.NaxFolders.Shell.Attach.";
+        name.append(channel, 40);
+        HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+        if (pipe == INVALID_HANDLE_VALUE) return nullptr;
+        ULONG server = 0;
+        OVERLAPPED operation = {};
+        operation.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        bool complete = false;
+        HANDLE process = nullptr;
+        if (operation.hEvent && GetNamedPipeServerProcessId(pipe, &server) && server == pid)
+            process = OpenProcess(SYNCHRONIZE | PROCESS_DUP_HANDLE, FALSE, pid);
+        if (process)
+        {
+            DWORD read = 0;
+            if (ReadFile(pipe, &reply, sizeof(reply), &read, &operation))
+                complete = read == sizeof(reply);
+            else if (GetLastError() == ERROR_IO_PENDING)
+            {
+                if (WaitForSingleObject(operation.hEvent, 200) != WAIT_OBJECT_0)
+                    CancelIoEx(pipe, &operation);
+                complete = GetOverlappedResult(pipe, &operation, &read, TRUE) && read == sizeof(reply);
+            }
+        }
+        if (operation.hEvent) CloseHandle(operation.hEvent);
+        CloseHandle(pipe);
+        if (complete) return process;
+        if (process) CloseHandle(process);
+        return nullptr;
+    }
+
+    void Attach(HWND requestedList)
     {
         // Obtaining IFolderView can pump Explorer's message queue and re-enter the hook before attachment completes.
-        WithAttachmentGuard([]
+        WithAttachmentGuard([requestedList]
         {
             HWND progman = FindWindowW(L"Progman", nullptr);
             HWND defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
@@ -2222,23 +2344,42 @@ namespace
                 defView = FindWindowExW(worker, nullptr, L"SHELLDLL_DefView", nullptr);
             }
             HWND list = defView ? FindWindowExW(defView, nullptr, L"SysListView32", L"FolderView") : nullptr;
-            if (!list || GetWindowThreadProcessId(list, nullptr) != GetCurrentThreadId()) return;
-            if (!ReadState()) return;
-            // A controller that asked the module to detach is not taken again. A new controller has another window, even
-            // when Windows gives it the process ID of the one before.
-            if (g_state.ControllerProcessId == g_detachedForController && g_state.ControllerWindow == g_detachedForWindow) return;
+            if (!list || list != requestedList || GetWindowThreadProcessId(list, nullptr) != GetCurrentThreadId()) return;
+            AttachmentReply reply = {};
+            DWORD pid = 0;
+            g_controllerProcess = OpenController(pid, reply);
+            if (!g_controllerProcess) return;
+            struct ReleaseFailedAttachment
+            {
+                ~ReleaseFailedAttachment()
+                {
+                    if (g_attached) return;
+                    if (g_publication) UnmapViewOfFile(g_publication);
+                    if (g_controllerProcess) CloseHandle(g_controllerProcess);
+                    g_publication = nullptr;
+                    g_controllerProcess = nullptr;
+                    g_controllerWindow = nullptr;
+                    g_controllerPid = 0;
+                    g_token = 0;
+                }
+            } cleanup;
+            HANDLE mapping = nullptr;
+            if (!reply.Mapping || reply.Mapping == INVALID_HANDLE_VALUE ||
+                !DuplicateHandle(g_controllerProcess, reply.Mapping, GetCurrentProcess(), &mapping, FILE_MAP_READ, FALSE, 0)) return;
+            g_publication = static_cast<const SharedState*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(SharedState)));
+            CloseHandle(mapping);
+            g_controllerPid = pid;
+            g_controllerWindow = reply.Window;
+            g_token = reply.Token;
+            if (!(g_token >> 16) || !Controller() || !ReadState()) return;
             g_list = list;
             g_defView = defView;
             g_layered = (GetWindowLongPtrW(defView, GWL_EXSTYLE) & WS_EX_LAYERED) != 0;
-            g_controllerProcess = OpenProcess(SYNCHRONIZE, FALSE, g_state.ControllerProcessId);
-            if (!g_controllerProcess) return;
             g_folderView = OpenDesktopFolderView();
             if (!SetWindowSubclass(g_defView, DefViewProc, SubclassId, 0))
             {
                 if (g_folderView) g_folderView->Release();
                 g_folderView = nullptr;
-                CloseHandle(g_controllerProcess);
-                g_controllerProcess = nullptr;
                 return;
             }
             if (!SetWindowSubclass(g_list, ListProc, SubclassId, 0))
@@ -2246,8 +2387,6 @@ namespace
                 RemoveWindowSubclass(g_defView, DefViewProc, SubclassId);
                 if (g_folderView) g_folderView->Release();
                 g_folderView = nullptr;
-                CloseHandle(g_controllerProcess);
-                g_controllerProcess = nullptr;
                 return;
             }
             // Stay loaded after Nax-Folders removes its hook, so a subclass procedure never points into unloaded code. The
@@ -2257,7 +2396,8 @@ namespace
             // A previous attachment's timers and frame state never carry over.
             g_detached = false; g_detachPending = false;
             g_framePosted = false; g_framePending = false; g_stateDeferred = false; g_notices.clear();
-            if (!RegisterWaitForSingleObject(&g_controllerWait, g_controllerProcess, ControllerEnded, nullptr, INFINITE, WT_EXECUTEONLYONCE))
+            g_watch = { g_list, g_token };
+            if (!RegisterWaitForSingleObject(&g_controllerWait, g_controllerProcess, ControllerEnded, &g_watch, INFINITE, WT_EXECUTEONLYONCE))
             {
                 // Without the wait, a timer checks whether Nax-Folders still runs.
                 g_controllerWait = nullptr;
@@ -2272,20 +2412,18 @@ namespace
             ForgetAllFences();
             if (g_state.HiddenAll) RedrawAllItems();
             RECT instance = { 0, static_cast<LONG>(g_instanceId), 0, 0 };
-            SendEvent(EventKind::Attached, -1, instance, POINT{});
+            if (!SendEvent(EventKind::Attached, -1, instance, POINT{})) Detach();
         });
     }
 }
 
 extern "C" __declspec(dllexport) LRESULT CALLBACK NaxFoldersHookProc(int code, WPARAM wParam, LPARAM lParam)
 {
-    // While the hook is installed it sees every message of Explorer's desktop thread. An attempt that fails (for example
-    // for a controller that asked the module to detach) is repeated at most every 250 ms, not on every message.
-    static ULONGLONG lastAttempt;
-    if (code >= 0 && !g_attached && GetTickCount64() - lastAttempt >= 250)
+    if (code >= 0 && wParam == PM_REMOVE && lParam && !g_attached)
     {
-        lastAttempt = GetTickCount64();
-        Attach();
+        static const UINT attach = RegisterWindowMessageW(AttachMessage);
+        const auto& message = *reinterpret_cast<const MSG*>(lParam);
+        if (message.message == attach) Attach(message.hwnd);
     }
     return CallNextHookEx(nullptr, code, wParam, lParam);
 }

@@ -1,15 +1,14 @@
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Windows.Threading;
 using NaxFolders.Native;
-using NaxFolders.Services;
 
 namespace NaxFolders.Shell;
 
 /// <summary>
-/// Connects Nax-Folders with its module inside Explorer: publishes the fences through shared memory, loads the module into
-/// the Explorer thread that owns the desktop icons, and turns the module's WM_COPYDATA messages into events.
+/// Connects Nax-Folders with its module inside Explorer: publishes the fences through an anonymous shared memory section,
+/// hands the handle and a per-attachment token to the module over a current-user named pipe, and verifies every message
+/// that comes back.
 /// </summary>
 internal sealed record ShellGrid(int OriginX, int OriginY, int CellWidth, int CellHeight, int Padding, int AnchorInset = 0, bool AlignToGrid = true);
 
@@ -26,16 +25,22 @@ internal sealed class ExplorerBridge : IDisposable
     private readonly uint _detachMessage = Win32.RegisterWindowMessage(ShellProtocol.DetachMessage);
     private readonly uint _dragMessage = Win32.RegisterWindowMessage(ShellProtocol.DragMessage);
     private readonly uint _snapshotMessage = Win32.RegisterWindowMessage(ShellProtocol.SnapshotMessage);
+    private readonly uint _attachMessage = Win32.RegisterWindowMessage(ShellProtocol.AttachMessage);
+    private readonly string _channel = $"{Environment.ProcessId:X8}{Guid.NewGuid():N}";
     private readonly DispatcherTimer _attachTimeout;
+    private ShellAttachment? _attachment;
+    private static ShellAttachment? _active;
     private IntPtr _hook;
     private IntPtr _loadedModule;
     private uint _sequence;
 
     public bool IsAttached { get; private set; }
+
     internal bool RequestSnapshot(int request)
     {
-        IntPtr list = ExplorerWindows.FindIconList();
-        return IsAttached && list != IntPtr.Zero && Win32.PostMessage(list, (int)_snapshotMessage, new IntPtr(Environment.ProcessId), new IntPtr(request));
+        var attachment = _attachment;
+        return IsAttached && attachment is not null &&
+            Win32.PostMessage(attachment.List, (int)_snapshotMessage, new IntPtr(attachment.Token), new IntPtr(request));
     }
 
     /// <summary>Raised on the UI thread for every message from the module, with the positions that follow some events.</summary>
@@ -50,7 +55,7 @@ internal sealed class ExplorerBridge : IDisposable
             throw new InvalidOperationException($"The shared state has {Marshal.SizeOf<SharedState>()} bytes, the module expects {ShellProtocol.StateSize}.");
         _ui = ui;
         _controllerWindow = controllerWindow;
-        _mapping = MemoryMappedFile.CreateOrOpen(ShellProtocol.StateMappingName, ShellProtocol.StateSize);
+        _mapping = MemoryMappedFile.CreateNew(null, ShellProtocol.StateSize);
         _view = _mapping.CreateViewAccessor(0, ShellProtocol.StateSize);
         _attachTimeout = new DispatcherTimer(DispatcherPriority.Normal, ui) { Interval = TimeSpan.FromSeconds(5) };
         _attachTimeout.Tick += (_, _) =>
@@ -58,6 +63,7 @@ internal sealed class ExplorerBridge : IDisposable
             _attachTimeout.Stop();
             if (IsAttached) return;
             RemoveHook();
+            ClearAttachment();
             AttachFailed?.Invoke("The module did not attach to Explorer within five seconds.");
         };
     }
@@ -87,7 +93,7 @@ internal sealed class ExplorerBridge : IDisposable
             AnchorInset = grid?.AnchorInset ?? 0,
             Count = Math.Min(fences.Count, ShellProtocol.MaxFences),
             Fences = new SharedFence[ShellProtocol.MaxFences],
-            OwnerCount = owners is { Count: <= ShellProtocol.MaxOwners } ? owners.Count : 0,
+            OwnerCount = owners is null ? 0 : Math.Min(owners.Count, ShellProtocol.MaxOwners),
             Owners = new SharedOwner[ShellProtocol.MaxOwners],
         };
         for (int index = 0; index < state.Fences.Length; index++) state.Fences[index] = index < state.Count ? fences[index] : new SharedFence { Title = "" };
@@ -112,9 +118,32 @@ internal sealed class ExplorerBridge : IDisposable
         Thread.MemoryBarrier();
         _view.Write(ShellProtocol.SequenceOffset, state.Sequence);
         _view.Flush();
-        IntPtr list = ExplorerWindows.FindIconList();
-        if (list != IntPtr.Zero && IsAttached) Win32.PostMessage(list, (int)_stateMessage, IntPtr.Zero, IntPtr.Zero);
+        if (IsAttached && _attachment is { } attachment)
+            Win32.PostMessage(attachment.List, (int)_stateMessage, new IntPtr(attachment.Token), IntPtr.Zero);
         return state.Sequence;
+    }
+
+    internal SharedState ReadPublishedState()
+    {
+        var bytes = new byte[ShellProtocol.StateSize];
+        _view.ReadArray(0, bytes, 0, bytes.Length);
+        var pinned = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+        try { return Marshal.PtrToStructure<SharedState>(pinned.AddrOfPinnedObject()); }
+        finally { pinned.Free(); }
+    }
+
+    internal IntPtr Send(uint message, int operation, IntPtr parameter, uint timeout, out IntPtr reply, bool packed = false)
+        => Send(_attachment, message, operation, parameter, timeout, out reply, packed);
+
+    internal static ShellAttachment? ActiveAttachment => Volatile.Read(ref _active);
+
+    internal static IntPtr Send(ShellAttachment? attachment, uint message, int operation, IntPtr parameter,
+        uint timeout, out IntPtr reply, bool packed = false)
+    {
+        reply = IntPtr.Zero;
+        if (attachment is null) return IntPtr.Zero;
+        long token = packed ? (attachment.Token & ~0xFFFFL) | (ushort)operation : attachment.Token;
+        return SendMessageTimeout(attachment.List, message, new IntPtr(token), parameter, 2, timeout, out reply);
     }
 
     /// <summary>
@@ -130,14 +159,27 @@ internal sealed class ExplorerBridge : IDisposable
             AttachFailed?.Invoke("Explorer's desktop icon list was not found.");
             return false;
         }
-        uint thread = GetWindowThreadProcessId(list, out _);
-        string copy = StagedCopy(modulePath);
-        _loadedModule = LoadLibrary(copy);
+        uint thread = GetWindowThreadProcessId(list, out uint explorerPid);
+        if (thread == 0 || GetWindowThreadProcessId(GetShellWindow(), out uint shellPid) == 0 || explorerPid != shellPid)
+        {
+            AttachFailed?.Invoke("The desktop icon list does not belong to the Windows shell.");
+            return false;
+        }
+        ClearAttachment();
+        ShellAttachment attachment;
+        try { _attachment = attachment = new ShellAttachment(modulePath, _channel, list, explorerPid); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            AttachFailed?.Invoke(ex.Message);
+            return false;
+        }
+        _loadedModule = LoadLibraryEx(attachment.Module, IntPtr.Zero, 0x00000800 /* LOAD_LIBRARY_SEARCH_SYSTEM32 */);
         IntPtr proc = _loadedModule == IntPtr.Zero ? IntPtr.Zero : GetProcAddress(_loadedModule, ShellProtocol.HookProcName);
         if (proc == IntPtr.Zero)
         {
-            AttachFailed?.Invoke($"The module {copy} could not be loaded (error {Marshal.GetLastWin32Error()}).");
+            AttachFailed?.Invoke($"The module {attachment.Module} could not be loaded (error {Marshal.GetLastWin32Error()}).");
             RemoveHook();
+            ClearAttachment();
             return false;
         }
         _hook = SetWindowsHookEx(WH_GETMESSAGE, proc, _loadedModule, thread);
@@ -145,76 +187,49 @@ internal sealed class ExplorerBridge : IDisposable
         {
             AttachFailed?.Invoke($"The hook into Explorer failed (error {Marshal.GetLastWin32Error()}).");
             RemoveHook();
+            ClearAttachment();
             return false;
         }
-        Win32.PostMessage(list, Win32.WM_NULL, IntPtr.Zero, IntPtr.Zero);
+        _ = attachment.ServeAsync(_mapping, _controllerWindow);
+        Win32.PostMessage(list, (int)_attachMessage, IntPtr.Zero, IntPtr.Zero);
         _attachTimeout.Start();
         return true;
     }
 
-    /// <summary>
-    /// Explorer keeps a loaded module until it restarts, which would lock the file against updates. The module is
-    /// therefore loaded from a copy named after its content, so a new version gets a new file.
-    /// </summary>
-    private static string StagedCopy(string modulePath)
-    {
-        string folder = Path.Combine(Log.DataFolder, "shell");
-        Directory.CreateDirectory(folder);
-        string hash = HashOf(modulePath);
-        string copy = Path.Combine(folder, $"NaxFolders.Shell-{hash}.dll");
-        // A copy cut short by a crash or a full disk would fail to load on every start. An existing copy is used only when
-        // its content matches, and a new one is written under a temporary name and renamed once complete. A damaged copy
-        // never loaded into Explorer, so nothing holds it open.
-        if (!File.Exists(copy) || HashOf(copy) != hash)
-        {
-            string temporary = copy + ".tmp";
-            File.Copy(modulePath, temporary, overwrite: true);
-            File.Move(temporary, copy, overwrite: true);
-        }
-        foreach (string old in Directory.GetFiles(folder, "NaxFolders.Shell-*.dll"))
-        {
-            if (string.Equals(old, copy, StringComparison.OrdinalIgnoreCase)) continue;
-            try
-            {
-                File.Delete(old);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // Still loaded in Explorer; removed after the next Explorer restart.
-            }
-        }
-        return copy;
-    }
-
-    private static string HashOf(string path) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)))[..16];
-
     /// <summary>Asks the module to give every icon back and stop. Safe to call when it is not attached.</summary>
     public void Detach()
     {
-        IntPtr list = ExplorerWindows.FindIconList();
-        if (list != IntPtr.Zero && IsAttached) SendMessageTimeout(list, _detachMessage, IntPtr.Zero, IntPtr.Zero, 0x0002 /* SMTO_ABORTIFHUNG */, 3000, out _);
-        IsAttached = false;
-        RemoveHook();
+        if (IsAttached) Send(_detachMessage, 0, IntPtr.Zero, 3000, out _);
+        Reset();
     }
 
     /// <summary>Handles WM_COPYDATA from the module; returns true when the message was one of the module's events.</summary>
     public bool TryHandleMessage(int message, IntPtr wParam, IntPtr lParam)
     {
+        var attachment = _attachment;
+        if (attachment is null) return false;
         if (message == (int)_dragMessage)
         {
-            var kind = (int)wParam == ShellProtocol.DragEnded ? ShellEventKind.IconsDragged : ShellEventKind.DragStarted;
+            long tag = wParam.ToInt64();
+            int operation = (ushort)tag;
+            if (!IsAttached || (tag & ~0xFFFFL) != (attachment.Token & ~0xFFFFL) ||
+                operation is not (ShellProtocol.DragEnded or ShellProtocol.DragBegan)) return false;
+            var kind = operation == ShellProtocol.DragEnded ? ShellEventKind.IconsDragged : ShellEventKind.DragStarted;
             // The module instance and the drag's number travel in lParam; the positions of the dragged icons are not known.
             long tagged = (long)lParam;
             var dragEvent = new ShellEvent { Kind = kind, Fence = 1, Left = (int)(tagged & 0xFFFFFFFF), Top = (int)((tagged >> 32) & 0xFFFFFFFF) };
-            _ui.BeginInvoke(() => Dispatch(dragEvent, []));
+            _ui.BeginInvoke(() => Dispatch(attachment, dragEvent, []));
             return true;
         }
-        if (message != WM_COPYDATA || lParam == IntPtr.Zero) return false;
+        if (message != WM_COPYDATA || lParam == IntPtr.Zero || wParam != attachment.List ||
+            GetWindowThreadProcessId(wParam, out uint sender) == 0 || sender != attachment.ExplorerPid) return false;
         var data = Marshal.PtrToStructure<COPYDATASTRUCT>(lParam);
         int header = Marshal.SizeOf<ShellEvent>();
-        if (data.cbData < header || (data.cbData - header) % 8 != 0 || data.lpData == IntPtr.Zero) return false;
+        if (data.dwData.ToInt64() != attachment.Token || data.cbData < header ||
+            data.cbData > header + ShellProtocol.MaxDraggedPoints * 8 || (data.cbData - header) % 8 != 0 || data.lpData == IntPtr.Zero) return false;
         ShellEvent shellEvent = Marshal.PtrToStructure<ShellEvent>(data.lpData);
-        int count = Math.Min((data.cbData - header) / 8, ShellProtocol.MaxDraggedPoints);
+        if (!Enum.IsDefined(shellEvent.Kind)) return false;
+        int count = (data.cbData - header) / 8;
         var points = new (int X, int Y)[count];
         for (int index = 0; index < count; index++)
         {
@@ -222,22 +237,25 @@ internal sealed class ExplorerBridge : IDisposable
             points[index] = (Marshal.ReadInt32(point), Marshal.ReadInt32(point + 4));
         }
         // Return at once: the module's thread waits for this message, and the handlers call back into Explorer.
-        _ui.BeginInvoke(() => Dispatch(shellEvent, points));
+        _ui.BeginInvoke(() => Dispatch(attachment, shellEvent, points));
         return true;
     }
 
-    private void Dispatch(ShellEvent shellEvent, IReadOnlyList<(int X, int Y)> points)
+    private void Dispatch(ShellAttachment attachment, ShellEvent shellEvent, IReadOnlyList<(int X, int Y)> points)
     {
+        if (_attachment != attachment) return;
         if (shellEvent.Kind == ShellEventKind.Attached)
         {
             IsAttached = true;
+            Volatile.Write(ref _active, attachment);
             _attachTimeout.Stop();
             RemoveHook();
         }
         else if (shellEvent.Kind == ShellEventKind.Detached)
         {
-            IsAttached = false;
+            Reset();
         }
+        else if (!IsAttached) return;
         EventReceived?.Invoke(shellEvent, points);
     }
 
@@ -245,7 +263,17 @@ internal sealed class ExplorerBridge : IDisposable
     public void Reset()
     {
         IsAttached = false;
+        _attachTimeout.Stop();
         RemoveHook();
+        ClearAttachment();
+    }
+
+    private void ClearAttachment()
+    {
+        if (_attachment is not { } attachment) return;
+        _attachment = null;
+        Interlocked.CompareExchange(ref _active, null, attachment);
+        attachment.Dispose();
     }
 
     private void RemoveHook()
@@ -272,7 +300,10 @@ internal sealed class ExplorerBridge : IDisposable
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr LoadLibrary(string path);
+    private static extern IntPtr LoadLibraryEx(string path, IntPtr file, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetShellWindow();
 
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern IntPtr GetProcAddress(IntPtr module, string name);

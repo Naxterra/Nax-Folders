@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.15
+
+- Icons whose bounding rectangles resize during a partial repaint clipped to a neighboring icon now retain their cached pixels and queue an uncovered-area repaint instead of dimming under the fence backdrop.
+- Hardened the Explorer shell channel (Protocol v10) with an anonymous shared-memory section passed over a current-user named pipe, per-attachment random tokens, sender process verification, and safe state-retry and detach guards during active shell calls, commits, and scrolling.
+- Fixed double tray menu popups under `NOTIFYICON_VERSION_4`, incomplete timer and message-window teardown during shutdown, unhandled cancellation during shutdown syncs, unhandled staging I/O errors during attachment, partial-failure COM leaks, owner table truncation past 4096 items, secondary-monitor stranger relocation, diagonal resize cursors on top corners, and zero-line mouse-wheel scroll settings.
+- Added rounded fence corners, subtle 1 px translucent borders, and a header roll-up chevron, plus full Windows 11 dark mode across Settings, Sorting Rules, and Input dialogs with single-instance window tracking and single-undo rule sorting.
+- Added a Manual sort option to the fence menu, configurable OLED fade and hide delays in Settings, a Pause OLED fade toggle in the tray menu, and a Move to monitor submenu on multi-monitor setups; removed the unused Snap to grid checkbox and broken global WPF scrollbar override.
+
 ## 0.1.14
 
 - Desktop refresh and icon repositioning now complete the requested composition before returning to partial item paints, clearing icon copies left outside their fences.

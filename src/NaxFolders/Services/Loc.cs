@@ -28,6 +28,7 @@ internal static class Loc
     public static string Redo => T("Redo layout change", "Änderung wiederholen");
     public static string HideAll => T("Hide icons and fences", "Symbole und Bereiche ausblenden");
     public static string ShowAll => T("Show icons and fences", "Symbole und Bereiche einblenden");
+    public static string PauseOledFade => T("Pause OLED fade", "OLED-Abdunkeln pausieren");
     public static string Settings => T("Settings...", "Einstellungen …");
     public static string Exit => T("Exit Nax-Folders", "Nax-Folders beenden");
 
@@ -49,6 +50,7 @@ internal static class Loc
     public static string Large => T("Large", "Groß");
     public static string ExtraLarge => T("Extra large", "Sehr groß");
     public static string SortBy => T("Sort by", "Sortieren nach");
+    public static string ManualOrder => T("Manual", "Manuell");
     public static string ByName => T("Name", "Name");
     public static string ByType => T("Type", "Typ");
     public static string ByModified => T("Date modified", "Änderungsdatum");
@@ -143,7 +145,9 @@ internal static class Loc
     public static string MatchCategoryLayouts => T("Match Apps and Games layout", "Layout von Apps und Spielen angleichen");
     public static string BeforeMatchingCategories => T("Before matching Apps and Games layout", "Vor dem Angleichen von Apps und Spielen");
     public static string AutoCategories => T("Recognize and sort new apps and games automatically", "Neue Apps und Spiele automatisch erkennen und einsortieren");
-    public static string OledMode => T("OLED mode: dark colors, fade after 1 minute, hide after 90 seconds", "OLED-Modus: dunkle Farben, nach 1 Minute abdunkeln, nach 90 Sekunden ausblenden");
+    public static string OledMode => T("OLED mode: dark colors, fade and hide while idle", "OLED-Modus: dunkle Farben, bei Inaktivität abdunkeln und ausblenden");
+    public static string OledFadeAfter => T("Fade after (seconds)", "Abdunkeln nach (Sekunden)");
+    public static string OledHideAfter => T("Hide after (seconds)", "Ausblenden nach (Sekunden)");
     public static string OledExplanation => T("Fences and desktop icons return when you move the mouse or press a key. Wallpaper and taskbar are controlled by Windows.", "Bereiche und Desktop-Symbole kehren bei Mausbewegung oder Tastendruck zurück. Hintergrundbild und Taskleiste werden von Windows gesteuert.");
     public static string BeforeCategorizing => T("Before separating apps and games", "Vor dem Trennen von Apps und Spielen");
     public static string CategoryName(ItemCategory category) => category switch { ItemCategory.Apps => T("Apps", "Apps"), ItemCategory.Games => T("Games", "Spiele"), _ => T("Any category", "Jede Kategorie") };

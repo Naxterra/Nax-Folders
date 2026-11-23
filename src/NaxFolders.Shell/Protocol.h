@@ -6,8 +6,8 @@
 namespace nax
 {
     constexpr unsigned int StateMagic = 0x4E414653; // "NAFS"
-    // Version 9: Sequence is zero while Nax-Folders writes a publication.
-    constexpr unsigned int StateVersion = 9;
+    // Version 10: anonymous shared-memory handle and per-attachment token passed over a current-user named pipe.
+    constexpr unsigned int StateVersion = 10;
     constexpr int MaxOwners = 4096;
     // Both sides clamp the title bar and title font to these limits, so they snap fences to the same lines at any scale.
     constexpr int MinHeaderHeight = 16;
@@ -18,7 +18,7 @@ namespace nax
     constexpr int MaxCoordinate = 65536;
     constexpr int MaxFences = 64;
     constexpr int TitleLength = 64;
-    constexpr const wchar_t* StateMappingName = L"Local\\Naxterra.NaxFolders.Shell.State";
+    constexpr const wchar_t* AttachMessage = L"Naxterra.NaxFolders.Shell.Attach.v10";
     constexpr const wchar_t* StateChangedMessage = L"Naxterra.NaxFolders.Shell.StateChanged";
     constexpr const wchar_t* DetachMessage = L"Naxterra.NaxFolders.Shell.Detach";
     constexpr const wchar_t* QueryPaintMessage = L"Naxterra.NaxFolders.Shell.QueryPaint";

@@ -34,7 +34,11 @@ internal static class RedrawSelfTest
             using var window = new HwndSource(new HwndSourceParameters("Nax-Folders redraw self-test") { Width = 0, Height = 0, WindowStyle = 0 });
             window.AddHook((IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled) =>
             {
-                if (bridge?.TryHandleMessage(message, wParam, lParam) == true) handled = true;
+                if (bridge?.TryHandleMessage(message, wParam, lParam) == true)
+                {
+                    handled = true;
+                    return new IntPtr(1);
+                }
                 return IntPtr.Zero;
             });
             try
@@ -112,12 +116,12 @@ internal static class RedrawSelfTest
                         original.AlignToGrid ? new ShellGrid(gridOrigin.X, gridOrigin.Y, original.CellWidth, original.CellHeight, 6, grid.AnchorInset) : null);
                     preview?.SetSource(rect, step);
                     await Task.Delay(150);
-                    SendMessageTimeout(list, Win32.RegisterWindowMessage(ShellProtocol.QueryPaintMessage), IntPtr.Zero, IntPtr.Zero, 2, 1000, out _);
+                    bridge.Send(Win32.RegisterWindowMessage(ShellProtocol.QueryPaintMessage), 0, IntPtr.Zero, 1000, out _);
                     DesktopSnapshot actual = await worker.Run(icons.Read);
                     foreach (string id in ids)
                         if (actual.Positions[id] != targets[id]) throw new InvalidOperationException($"Explorer did not retain a requested test position at step {step}.");
                     byte[] pixels = CaptureIcons(list, out int w, out int h);
-                    SendMessageTimeout(list, Win32.RegisterWindowMessage(ShellProtocol.QueryPaintMessage), IntPtr.Zero, IntPtr.Zero, 2, 1000, out _);
+                    bridge.Send(Win32.RegisterWindowMessage(ShellProtocol.QueryPaintMessage), 0, IntPtr.Zero, 1000, out _);
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                     if (paintStatus is not { } status || ((status.Fence & 1) != 0 && (status.Right == 0 || status.ScreenX != 0)))
                         throw new InvalidOperationException("The native retained-icon buffer was not active; rendering cannot be certified.");

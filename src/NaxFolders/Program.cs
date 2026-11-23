@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Windows;
-using System.Windows.Markup;
 using NaxFolders.Native;
 using NaxFolders.Services;
 
@@ -77,7 +76,6 @@ public static class Program
         }
         Win32.AllowDarkMenus();
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-        app.Resources.MergedDictionaries.Add((ResourceDictionary)XamlReader.Parse(Styles));
         var controller = new DesktopController();
 
         app.DispatcherUnhandledException += (_, e) =>
@@ -143,32 +141,4 @@ public static class Program
         instance.ReleaseMutex();
         return true;
     }
-
-    /// <summary>Thin scroll bars for the fences.</summary>
-    private const string Styles = """
-        <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-          <Style TargetType="ScrollBar">
-            <Setter Property="Width" Value="6" />
-            <Setter Property="MinWidth" Value="6" />
-            <Setter Property="Template">
-              <Setter.Value>
-                <ControlTemplate TargetType="ScrollBar">
-                  <Track x:Name="PART_Track" IsDirectionReversed="True">
-                    <Track.Thumb>
-                      <Thumb>
-                        <Thumb.Template>
-                          <ControlTemplate TargetType="Thumb">
-                            <Border CornerRadius="3" Background="#80FFFFFF" Margin="1,2" />
-                          </ControlTemplate>
-                        </Thumb.Template>
-                      </Thumb>
-                    </Track.Thumb>
-                  </Track>
-                </ControlTemplate>
-              </Setter.Value>
-            </Setter>
-          </Style>
-        </ResourceDictionary>
-        """;
 }

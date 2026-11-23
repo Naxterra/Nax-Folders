@@ -7,6 +7,7 @@
 #include <string>
 #include <cstring>
 #include <functional>
+#include <cstdint>
 
 namespace nax
 {
@@ -103,6 +104,7 @@ namespace nax
         std::unique_ptr<ArgbSurface> frame_;
         std::unique_ptr<PresentationSurface> presentation_;
         std::vector<RECT> presentationAreas_;
+        std::vector<RECT> uncoveredRects_;
 
         void CopyIcon(const Slot& slot, HDC dc)
         {
@@ -219,7 +221,8 @@ namespace nax
         int LastFailure = 0;
         bool LastPresentCached = false;
         unsigned long long Revision = 0;
-        void Reset() { icons_.clear(); slots_.clear(); IndexSlots(); visited_ = {}; frame_.reset(); presentation_.reset(); presentationAreas_.clear(); Revision++; }
+        void Reset() { icons_.clear(); slots_.clear(); IndexSlots(); visited_ = {}; frame_.reset(); presentation_.reset(); presentationAreas_.clear(); uncoveredRects_.clear(); Revision++; }
+        std::vector<RECT> TakeUncoveredRects() { auto rects = std::move(uncoveredRects_); uncoveredRects_.clear(); return rects; }
         bool Present(HDC dc)
         {
             LastPresentCached = false;
@@ -246,6 +249,9 @@ namespace nax
         bool Begin(HWND list, HDC dc, Hidden isHidden, Identity identity, bool reuseLayout = false, bool trustLayout = false, bool restore = true)
         {
             LastFailure = 1;
+            RECT dcClip = {};
+            int clipKind = GetClipBox(dc, &dcClip);
+            if (clipKind == NULLREGION) return false;
             RECT client = {};
             GetClientRect(list, &client);
             int width = client.right, height = client.bottom;
@@ -257,7 +263,7 @@ namespace nax
             }
             int count = static_cast<int>(SendMessageW(list, LVM_GETITEMCOUNT, 0, 0));
             LastFailure = 2;
-            if (count > 4096) return false;
+            if (count < 0 || count > 4096) { Reset(); return false; }
             bool reuse = reuseLayout && slots_.size() == static_cast<size_t>(count);
             if (reuse && !trustLayout)
             {
@@ -276,6 +282,9 @@ namespace nax
             else
             {
                 Revision++;
+                std::unordered_map<std::string, RECT> previousRects;
+                previousRects.reserve(slots_.size());
+                for (const Slot& prior : slots_) previousRects[prior.Id] = prior.Rect;
                 slots_.clear();
                 std::unordered_set<std::string> alive;
                 long long pixels = 0;
@@ -284,22 +293,53 @@ namespace nax
                     std::string id = identity(index);
                     RECT rect = { LVIR_BOUNDS, 0, 0, 0 };
                     LastFailure = 3;
-                    if (id.empty()) return false;
+                    if (id.empty() || alive.contains(id)) { Reset(); return false; }
                     LastFailure = 4;
-                    if (!SendMessageW(list, LVM_GETITEMRECT, index, reinterpret_cast<LPARAM>(&rect))) return false;
+                    if (!SendMessageW(list, LVM_GETITEMRECT, index, reinterpret_cast<LPARAM>(&rect))) { Reset(); return false; }
                     int w = rect.right - rect.left, h = rect.bottom - rect.top;
                     if (w <= 0 || h <= 0 || w > 1024 || h > 1024) continue;
                     pixels += static_cast<long long>(w) * h;
-                    if (pixels > 64 * 1024 * 1024) return false;
+                    if (pixels > 64 * 1024 * 1024) { Reset(); return false; }
                     Slot slot = { id, index, rect, isHidden(index) };
                     alive.insert(id);
                     auto& icon = icons_[id];
                     if (!icon || icon->Width != w || icon->Height != h)
                     {
+                        auto previous = std::move(icon);
                         icon = std::make_unique<ArgbSurface>(w, h);
                         if (!icon->Valid()) { Reset(); return false; }
                         icon->Clear();
+                        if (previous && previous->Valid())
+                        {
+                            // Preserve existing glyph pixels when an icon's bounding rect changes size during a partial
+                            // paint clipped to a neighbour, so PreserveIcons never drops it and dims it under the backdrop.
+                            int offsetX = 0, offsetY = 0;
+                            if (auto prior = previousRects.find(id); prior != previousRects.end())
+                            {
+                                offsetX = prior->second.left - rect.left;
+                                offsetY = prior->second.top - rect.top;
+                            }
+                            int srcX = (std::max)(0, -offsetX), srcY = (std::max)(0, -offsetY);
+                            int dstX = (std::max)(0, offsetX), dstY = (std::max)(0, offsetY);
+                            int copyW = (std::min)(previous->Width - srcX, w - dstX);
+                            int copyH = (std::min)(previous->Height - srcY, h - dstY);
+                            if (copyW > 0 && copyH > 0)
+                            {
+                                GdiFlush();
+                                for (int row = 0; row < copyH; row++)
+                                {
+                                    memcpy(
+                                        icon->Pixels + static_cast<size_t>(dstY + row) * w + dstX,
+                                        previous->Pixels + static_cast<size_t>(srcY + row) * previous->Width + srcX,
+                                        static_cast<size_t>(copyW) * sizeof(DWORD));
+                                }
+                                icon->Dirty = true;
+                            }
+                        }
                         CopyIcon(slot, dc);
+                        RECT covered = {};
+                        bool fullyCovered = clipKind == SIMPLEREGION && IntersectRect(&covered, &dcClip, &rect) && EqualRect(&covered, &rect);
+                        if (!slot.Hidden && !fullyCovered) uncoveredRects_.push_back(rect);
                     }
                     slots_.push_back(slot);
                 }
@@ -315,7 +355,7 @@ namespace nax
             if (restore)
             {
                 // The identity callbacks above can pump messages; a reset meanwhile must not leave a freed frame in use.
-                if (!frame_ || !frame_->Valid()) { LastFailure = 5; return false; }
+                if (!frame_ || !frame_->Valid()) { LastFailure = 5; Reset(); return false; }
                 frame_->Clear();
                 BlendIcons(frame_->Dc);
                 BitBlt(dc, 0, 0, width, height, frame_->Dc, 0, 0, SRCCOPY);
@@ -421,7 +461,9 @@ namespace nax
             {
                 if (slot.Hidden) continue;
                 RECT clip = {}; if (!IntersectRect(&clip, &client, &slot.Rect)) continue;
-                const auto& icon = icons_.at(slot.Id);
+                auto found = icons_.find(slot.Id);
+                if (found == icons_.end() || !found->second || !found->second->Valid()) continue;
+                const auto& icon = found->second;
                 for (int y = clip.top; y < clip.bottom; y++) for (int x = clip.left; x < clip.right; x++)
                 {
                     size_t offset = static_cast<size_t>(y) * backdrop.Width + x;
@@ -429,7 +471,10 @@ namespace nax
                     DWORD& background = backdrop.Pixels[offset];
                     DWORD alpha = background >> 24;
                     if (!alpha || visited_[mark]) continue;
-                    DWORD pixel = icon->Pixels[static_cast<size_t>(y - slot.Rect.top) * icon->Width + x - slot.Rect.left];
+                    const auto iconX = static_cast<std::int64_t>(x) - slot.Rect.left;
+                    const auto iconY = static_cast<std::int64_t>(y) - slot.Rect.top;
+                    if (iconX < 0 || iconX >= icon->Width || iconY < 0 || iconY >= icon->Height) continue;
+                    DWORD pixel = icon->Pixels[static_cast<size_t>(iconY) * icon->Width + static_cast<size_t>(iconX)];
                     DWORD coverage = (pixel >> 24) * opacity / 255;
                     if (!coverage) continue;
                     visited_[mark] = 1;
@@ -486,7 +531,9 @@ namespace nax
                 if (include && !include(slot.Index)) continue;
                 RECT overlap = {};
                 if (region && !IntersectRect(&overlap, region, &slot.Rect)) continue;
-                auto& icon = icons_.at(slot.Id);
+                auto found = icons_.find(slot.Id);
+                if (found == icons_.end() || !found->second || !found->second->Valid()) continue;
+                auto& icon = found->second;
                 AlphaBlend(target, slot.Rect.left + offset.x, slot.Rect.top + offset.y, icon->Width, icon->Height, icon->Dc, 0, 0, icon->Width, icon->Height, blend);
             }
             RestoreDC(target, saved);

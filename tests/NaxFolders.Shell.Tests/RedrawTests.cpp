@@ -41,7 +41,7 @@ namespace
         g_previewRetired = 0; g_previewRetireTimeouts = 0;
         SetWindowSubclass(g_list, ListProc, SubclassId, 0);
         g_icons.Reset();
-        g_backdrop.Reset(); g_capturing = false; g_needsWakePaint = false;
+        g_backdrop.Reset(); g_capturing = false; g_passthrough = false; g_surfaceDirty = false; g_capturingDragIcons = false; g_ensuringItemKeys = false; g_needsWakePaint = false;
         g_observedFrames = 0; g_iconUploads = 0;
         KillTimer(g_list, PaintBatchTimer); g_paintBatchDepth = 0; g_paintDeferred = false; g_batchMoves = false;
         g_drawDepth = 0; g_buffering = false; g_replaying = false; g_currentListMessage = 0; g_itemKeys.clear();
@@ -1328,6 +1328,250 @@ namespace
         UINT query = RegisterWindowMessageW(QueryPaintMessage);
         Require(ListProc(g_list, query, wrong, 0, SubclassId, 0) == 0, "QueryPaint accepted a foreign token");
     }
+    struct HostedDesktop
+    {
+        HWND Host = nullptr;
+        HWND Worker = nullptr;
+        HWND View = nullptr;
+        HWND List = nullptr;
+        HWND PreviousView = nullptr;
+        HWND PreviousList = nullptr;
+        bool PreviousAttached = false;
+        HIMAGELIST Images = nullptr;
+        HostedDesktop()
+        {
+            PreviousView = g_defView; PreviousList = g_list; PreviousAttached = g_attached;
+            Host = CreateWindowExW(0, L"STATIC", L"Simulated Progman", WS_POPUP, 0, 0, 600, 300, nullptr, nullptr, g_instance, nullptr);
+            Require(Host != nullptr, "simulated Progman creation failed");
+            View = CreateWindowExW(WS_EX_LAYERED, L"STATIC", L"Simulated DefView", WS_CHILD, 0, 0, 600, 300, Host, nullptr, g_instance, nullptr);
+            Require(View != nullptr, "simulated DefView creation failed");
+            Worker = CreateWindowExW(0, L"STATIC", L"Simulated WorkerW", WS_CHILD, 0, 0, 600, 300, Host, nullptr, g_instance, nullptr);
+            Require(Worker != nullptr, "simulated WorkerW creation failed");
+            SetWindowPos(Worker, View, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            List = CreateWindowExW(0, WC_LISTVIEWW, L"Simulated FolderView", WS_CHILD | LVS_ICON, 0, 0, 600, 300, View, nullptr, g_instance, nullptr);
+            Require(List != nullptr, "simulated FolderView creation failed");
+            Images = ImageList_Create(32, 32, ILC_COLOR32, 1, 1);
+            ImageList_AddIcon(Images, LoadIconW(nullptr, IDI_INFORMATION));
+            SendMessageW(List, LVM_SETIMAGELIST, LVSIL_NORMAL, reinterpret_cast<LPARAM>(Images));
+            LVITEMW item = {}; wchar_t title[] = L"Hosted icon"; item.mask = LVIF_TEXT | LVIF_IMAGE; item.pszText = title; item.iImage = 0;
+            SendMessageW(List, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&item));
+            SendMessageW(List, LVM_SETITEMPOSITION, 0, MAKELPARAM(100, 100));
+            SetWindowSubclass(View, DefViewProc, SubclassId, 0);
+            SetWindowSubclass(List, ListProc, SubclassId, 0);
+            g_defView = View; g_list = List; g_attached = true;
+            g_backdrop.Reset(); g_icons.Reset();
+            g_passthrough = false; g_surfaceDirty = false; g_capturingDragIcons = false; g_capturing = false;
+            g_buffering = false; g_replaying = false; g_drawDepth = 0; g_needsWakePaint = false; g_forceFrame = false;
+            g_observedFrames = 0; g_iconUploads = 0; g_itemLayoutReusable = false;
+        }
+        ~HostedDesktop()
+        {
+            DestroyGhost(); g_drag = DragMode::None; g_dragFence = -1; g_previewActive = false; g_previewRetiring = false;
+            g_backdrop.Reset(); g_icons.Reset();
+            g_passthrough = false; g_surfaceDirty = false; g_capturingDragIcons = false; g_capturing = false;
+            g_buffering = false; g_replaying = false; g_drawDepth = 0;
+            if (List) RemoveWindowSubclass(List, ListProc, SubclassId);
+            if (View) RemoveWindowSubclass(View, DefViewProc, SubclassId);
+            if (Host) DestroyWindow(Host);
+            if (Images) ImageList_Destroy(Images);
+            g_defView = PreviousView; g_list = PreviousList; g_attached = PreviousAttached;
+        }
+    };
+    void BackdropSitsBehindDefViewAndRecoversZOrder()
+    {
+        Reset();
+        HostedDesktop desktop;
+        Require(DesktopBackdrop::CanSitBehindView(desktop.View), "hosted DefView was not recognized as supporting a sibling backdrop");
+        Require(UpdateDesktopBackdrop(), "hosted UpdateDesktopBackdrop failed");
+        Require(g_backdrop.Ready() && g_backdrop.BehindView(), "backdrop did not enter BehindView mode");
+        Require(GetParent(g_backdrop.Window()) == desktop.Host, "backdrop was not parented to DefView's host");
+        Require(GetWindow(desktop.View, GW_HWNDNEXT) == g_backdrop.Window(), "backdrop was not placed directly below DefView");
+        Require(GetWindow(g_backdrop.Window(), GW_HWNDNEXT) == desktop.Worker, "backdrop was not placed above the wallpaper WorkerW");
+        int initialUpdates = g_backdrop.Updates;
+        g_icons.Revision += 10;
+        Require(UpdateDesktopBackdrop() && g_backdrop.Updates == initialUpdates, "icon revision changes triggered backdrop redraws in BehindView mode");
+        // Verify pixel-only fence updates do not reposition or reorder windows when Z-order is intact.
+        backdropPositions = 0;
+        SetWindowSubclass(g_backdrop.Window(), CountBackdropPositions, 0x4246, 0);
+        g_state.Fences[0].Left += 4;
+        Require(UpdateDesktopBackdrop() && g_backdrop.Updates == initialUpdates + 1 && backdropPositions == 0,
+            "a pixel-only fence update repositioned the BehindView backdrop");
+        RemoveWindowSubclass(g_backdrop.Window(), CountBackdropPositions, 0x4246);
+        // 1) If DefView itself changes Z-order (e.g. moved below WorkerW), WM_WINDOWPOSCHANGED re-anchors backdrop directly below DefView.
+        SetWindowPos(desktop.View, desktop.Worker, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        Require(GetWindow(desktop.View, GW_HWNDNEXT) == g_backdrop.Window(), "WM_WINDOWPOSCHANGED failed to keep backdrop directly below DefView");
+        // Restore DefView to top, then verify backdrop follows directly below DefView above WorkerW.
+        SetWindowPos(desktop.View, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        Require(GetWindow(desktop.View, GW_HWNDNEXT) == g_backdrop.Window(), "WM_WINDOWPOSCHANGED failed to restore backdrop directly below DefView");
+        Require(GetWindow(g_backdrop.Window(), GW_HWNDNEXT) == desktop.Worker, "restored backdrop was not above WorkerW");
+        // 2) If WorkerW is inserted directly below DefView without touching DefView, EnsureZOrder/paint restores order.
+        SetWindowPos(desktop.Worker, desktop.View, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        Require(GetWindow(desktop.View, GW_HWNDNEXT) == desktop.Worker, "test failed to displace backdrop Z-order");
+        Require(UpdateDesktopBackdrop(), "UpdateDesktopBackdrop failed during Z-order repair");
+        Require(GetWindow(desktop.View, GW_HWNDNEXT) == g_backdrop.Window(), "UpdateDesktopBackdrop failed to repair displaced backdrop Z-order");
+        Require(GetWindow(g_backdrop.Window(), GW_HWNDNEXT) == desktop.Worker, "repaired backdrop was not above WorkerW");
+        // 3) Reparenting DefView to a new top-level host (Win10/11 23H2 WorkerW transition) migrates the backdrop immediately via WM_WINDOWPOSCHANGED,
+        // and if WM_WINDOWPOSCHANGED was busy, EnsureZOrder detects the host mismatch and pass-through paint migrates it.
+        HWND secondHost = CreateWindowExW(0, L"STATIC", L"Simulated Top WorkerW", WS_POPUP, 0, 0, 600, 300, nullptr, nullptr, g_instance, nullptr);
+        Require(secondHost != nullptr, "second simulated host failed");
+        g_renderBusy = true;
+        SetParent(desktop.View, secondHost);
+        g_renderBusy = false;
+        Require(!g_backdrop.EnsureZOrder(desktop.View), "EnsureZOrder did not detect DefView reparenting");
+        Surface surface;
+        Stage(surface.Image.Dc, CDDS_PREPAINT);
+        Stage(surface.Image.Dc, CDDS_POSTPAINT);
+        Require(g_backdrop.Ready() && g_backdrop.BehindView() && GetParent(g_backdrop.Window()) == secondHost,
+            "pass-through paint did not migrate backdrop after DefView reparenting");
+        Require(GetWindow(desktop.View, GW_HWNDNEXT) == g_backdrop.Window(), "migrated backdrop was not directly below DefView");
+        SetParent(desktop.View, desktop.Host);
+        Require(GetParent(g_backdrop.Window()) == desktop.Host && GetWindow(desktop.View, GW_HWNDNEXT) == g_backdrop.Window(),
+            "WM_WINDOWPOSCHANGED did not immediately migrate backdrop back to original host");
+        DestroyWindow(secondHost);
+    }
+    void BehindViewNormalPaintsPassThroughWithoutCorruptingSelections()
+    {
+        Reset();
+        HostedDesktop desktop;
+        LVITEMW second = {}; wchar_t secondTitle[] = L"Outside icon";
+        second.mask = LVIF_TEXT | LVIF_IMAGE; second.iItem = 1; second.pszText = secondTitle; second.iImage = 0;
+        Require(SendMessageW(desktop.List, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&second)) == 1, "second hosted item failed");
+        SendMessageW(desktop.List, LVM_SETITEMPOSITION, 1, MAKELPARAM(480, 100));
+        Require(UpdateDesktopBackdrop(), "hosted backdrop failed");
+        Require(PassThroughIconPaints(), "normal BehindView desktop did not enter pure pass-through mode");
+        Surface surface;
+        RECT item = ItemRect(0), outside = ItemRect(1);
+        surface.Mark(item);
+        surface.Mark(outside);
+        // Simulate Explorer's translucent selection box extending outside LVIR_BOUNDS.
+        constexpr DWORD SelectionGlow = 0x50C0C8D0;
+        RECT expanded = { max(0L, item.left - 6), max(0L, item.top - 4), min(599L, item.right + 6), min(299L, item.bottom + 8) };
+        for (int x = expanded.left; x < expanded.right; x++)
+        {
+            surface.Image.Pixels[expanded.top * 600 + x] = SelectionGlow;
+            surface.Image.Pixels[(expanded.bottom - 1) * 600 + x] = SelectionGlow;
+        }
+        GdiFlush();
+        std::vector<DWORD> expected(surface.Image.Pixels, surface.Image.Pixels + 600 * 300);
+        int updatesBefore = g_backdrop.Updates;
+        for (int pass = 0; pass < 50; pass++)
+        {
+            LRESULT flags = Stage(surface.Image.Dc, CDDS_PREPAINT);
+            Require((flags & CDRF_NOTIFYITEMDRAW) == 0 && (flags & CDRF_NOTIFYPOSTPAINT) != 0,
+                "normal BehindView pass-through requested item draw notifications");
+            Stage(surface.Image.Dc, CDDS_POSTPAINT);
+        }
+        GdiFlush();
+        Require(std::equal(expected.begin(), expected.end(), surface.Image.Pixels),
+            "normal BehindView paints altered selection highlight or icon pixels");
+        Require(g_iconUploads == 0 && g_backdrop.Updates == updatesBefore && g_observedFrames == 50,
+            "normal BehindView paints uploaded icons or redrew the backdrop");
+        // Roll up fence 0: hidden items are skipped via CDRF_SKIPDEFAULT while visible items stay untouched.
+        g_state.Fences[0].RolledUp = 1;
+        LRESULT rolledFlags = Stage(surface.Image.Dc, CDDS_PREPAINT);
+        Require((rolledFlags & CDRF_NOTIFYITEMDRAW) != 0, "rolled BehindView fence did not request item filtering");
+        Require((Stage(surface.Image.Dc, CDDS_ITEMPREPAINT, 0) & CDRF_SKIPDEFAULT) != 0, "rolled BehindView item was not skipped");
+        Require((Stage(surface.Image.Dc, CDDS_ITEMPREPAINT, 1) & CDRF_SKIPDEFAULT) == 0, "visible BehindView item outside rolled fence was skipped");
+        Stage(surface.Image.Dc, CDDS_POSTPAINT);
+        GdiFlush();
+        Require(surface.At(outside.left + 5, outside.top + 5) == Marker, "visible BehindView item was cleared by BeforeItem");
+    }
+    void FocusOrSelectionChangeInvalidatesBufferedItemRects()
+    {
+        Reset();
+        g_itemLayoutReusable = true;
+        NMLISTVIEW select = {}; select.hdr = {g_list, 1, LVN_ITEMCHANGED}; select.iItem = 0;
+        select.uChanged = LVIF_STATE; select.uOldState = 0; select.uNewState = LVIS_SELECTED;
+        SendMessageW(g_defView, WM_NOTIFY, 1, reinterpret_cast<LPARAM>(&select));
+        Require(!g_itemLayoutReusable, "selection state change kept stale LVIR_BOUNDS reusable");
+        g_itemLayoutReusable = true;
+        NMLISTVIEW focus = {}; focus.hdr = {g_list, 1, LVN_ITEMCHANGED}; focus.iItem = 0;
+        focus.uChanged = LVIF_STATE; focus.uOldState = LVIS_SELECTED; focus.uNewState = LVIS_SELECTED | LVIS_FOCUSED;
+        SendMessageW(g_defView, WM_NOTIFY, 1, reinterpret_cast<LPARAM>(&focus));
+        Require(!g_itemLayoutReusable, "focus state change kept stale LVIR_BOUNDS reusable");
+    }
+    void BehindViewDragKeepsStationaryClickSilentAndCapturesOnMove()
+    {
+        Reset();
+        HostedDesktop desktop;
+        Require(UpdateDesktopBackdrop(), "hosted backdrop failed");
+        ValidateRect(desktop.List, nullptr);
+        int updatesBefore = g_backdrop.Updates;
+        BeginDrag(DragMode::Move, 0, 0, {100, 40}, false);
+        Require(!g_dragIcons && g_iconUploads == 0 && g_backdrop.Updates == updatesBefore,
+            "stationary BehindView title press captured icons or repainted");
+        EndDrag(true);
+        Require(!g_needsWakePaint && !g_framePosted && !GetUpdateRect(desktop.List, nullptr, FALSE),
+            "stationary BehindView title click invalidated the desktop");
+        // Now perform an actual drag move and verify drag icons capture on first movement and preview retires on pass-through post-paint.
+        BeginDrag(DragMode::Move, 0, 0, {100, 40}, false);
+        UpdateDrag({140, 60});
+        Require(g_dragIcons != nullptr && g_previewActive && IsWindowVisible(g_ghost),
+            "first BehindView drag move did not capture icons and show preview");
+        RECT item = ItemRect(0);
+        int capturedPixels = 0;
+        GdiFlush();
+        for (int y = max(0L, item.top - g_dragOriginal.top); y < min(static_cast<LONG>(g_dragIcons->Height), item.bottom - g_dragOriginal.top); y++)
+            for (int x = max(0L, item.left - g_dragOriginal.left); x < min(static_cast<LONG>(g_dragIcons->Width), item.right - g_dragOriginal.left); x++)
+                if (g_dragIcons->Pixels[static_cast<size_t>(y) * g_dragIcons->Width + x] >> 24) capturedPixels++;
+        Require(capturedPixels > 0, "BehindView WM_PRINTCLIENT drag capture did not render the fence item into g_dragIcons");
+        Require(g_backdrop.Updates > updatesBefore, "starting BehindView drag did not hide the source fence on the backdrop");
+        g_paintBatchDepth = 1;
+        EndDrag(true);
+        Require(g_previewRetiring && IsWindowVisible(g_ghost), "BehindView drop hid preview before replacement paint completed");
+        g_paintBatchDepth = 0; g_framePosted = false; KillTimer(desktop.List, FlushFrameTimer);
+        Surface surface;
+        Stage(surface.Image.Dc, CDDS_PREPAINT);
+        Stage(surface.Image.Dc, CDDS_POSTPAINT);
+        Require(!g_previewRetiring && !IsWindowVisible(g_ghost) && g_previewRetired == 1,
+            "pass-through post-paint did not retire the BehindView drag preview");
+        // Verify a nested WM_PAINT during drag capture is not hijacked by g_capturingDragIcons.
+        g_capturingDragIcons = true;
+        g_dragFence = 0;
+        g_state.OwnerCount = 1;
+        g_state.Owners[0] = {static_cast<unsigned int>(SendMessageW(desktop.List, LVM_MAPINDEXTOID, 0, 0)), 1, 0};
+        UINT savedMessage = g_currentListMessage;
+        g_currentListMessage = WM_PAINT;
+        Surface nested;
+        Stage(nested.Image.Dc, CDDS_PREPAINT);
+        Require((Stage(nested.Image.Dc, CDDS_ITEMPREPAINT, 0) & CDRF_SKIPDEFAULT) == 0,
+            "nested WM_PAINT was hijacked by g_capturingDragIcons");
+        Stage(nested.Image.Dc, CDDS_POSTPAINT);
+        g_currentListMessage = WM_PRINTCLIENT;
+        Require((Stage(nested.Image.Dc, CDDS_ITEMPREPAINT, 0) & CDRF_SKIPDEFAULT) != 0,
+            "WM_PRINTCLIENT drag capture did not filter foreign fence icons");
+        g_currentListMessage = savedMessage;
+        g_capturingDragIcons = false;
+        g_dragFence = -1;
+        g_state.OwnerCount = 0;
+    }
+    void BehindViewOledFadeAndWakeReturnsToPassThrough()
+    {
+        Reset();
+        HostedDesktop desktop;
+        Require(UpdateDesktopBackdrop(), "hosted backdrop failed");
+        Require(PassThroughIconPaints(), "initial BehindView state was not pass-through");
+        Surface surface;
+        RECT item = ItemRect(0); surface.Mark(item);
+        g_state.PresentationOpacity = 128;
+        Frame(surface);
+        Require(g_surfaceDirty && !PassThroughIconPaints(), "OLED dim did not mark BehindView surface dirty");
+        g_state.PresentationOpacity = 0;
+        Frame(surface);
+        Require(surface.At(item.left + 5, item.top + 5) == 0, "OLED sleep left static icon pixels in BehindView mode");
+        QueueFrame();
+        Require(g_framePosted, "test failed to queue a pending fade frame before wake");
+        ListProc(desktop.List, WM_MOUSEMOVE, 0, MAKELPARAM(500, 280), SubclassId, 0);
+        Require(g_state.PresentationOpacity == 255 && !g_surfaceDirty && !g_framePosted && PassThroughIconPaints(),
+            "OLED mouse wake did not clear queued frame and return BehindView mode to pure pass-through");
+        // Fallback buffered paint recovering BehindView backdrop must clear baked fences instead of entering pass-through dirty.
+        g_backdrop.Error = ERROR_INVALID_HANDLE;
+        Require(!g_backdrop.Ready(), "simulated backdrop error did not clear Ready");
+        g_state.PresentationOpacity = 255;
+        Frame(surface);
+        Require(g_backdrop.Ready() && g_backdrop.BehindView() && !g_surfaceDirty && PassThroughIconPaints(),
+            "recovering BehindView backdrop after a fallback paint did not schedule clean pass-through transition");
+    }
 }
 int main()
 {
@@ -1412,6 +1656,11 @@ int main()
     run("resized_icon_survives_partial_neighbour_paint_without_dimming", "An icon whose bounding rect changes during a partial paint clipped to a neighbour keeps its glyph and is not dimmed by the backdrop.", ResizedIconSurvivesPartialNeighbourPaint);
     run("all_four_resize_corners_use_diagonal_cursors", "All four fence resize corners return the matching diagonal resize cursor.", AllFourResizeCornersUseDiagonalCursors);
     run("protocol_v10_rejects_foreign_tokens_on_control_messages", "Control messages with a mismatched token are refused and leave native state untouched.", ProtocolV10RejectsForeignTokens);
+    run("backdrop_sits_behind_defview_and_recovers_z_order", "Hosted DefView places the backdrop as a sibling directly below DefView above WorkerW, ignores icon revisions, and restores Z-order on displacement.", BackdropSitsBehindDefViewAndRecoversZOrder);
+    run("behind_view_normal_paints_pass_through_without_corrupting_selections", "Fifty BehindView paints leave selection boxes and icons untouched with zero uploads, while rolled fences skip only hidden items.", BehindViewNormalPaintsPassThroughWithoutCorruptingSelections);
+    run("focus_or_selection_change_invalidates_buffered_item_rects", "Selection and focus changes clear cached item layout reusability so buffered paints refresh LVIR_BOUNDS.", FocusOrSelectionChangeInvalidatesBufferedItemRects);
+    run("behind_view_drag_keeps_stationary_click_silent_and_captures_on_move", "BehindView title clicks do zero repaints while dragging captures fence icons on first move and retires the preview on pass-through completion.", BehindViewDragKeepsStationaryClickSilentAndCapturesOnMove);
+    run("behind_view_oled_fade_and_wake_returns_to_passthrough", "BehindView OLED dim and sleep clear static pixels and waking restores pure native pass-through.", BehindViewOledFadeAndWakeReturnsToPassThrough);
     KillTimer(g_list, HoverTimer);
     RemoveWindowSubclass(g_list, ListProc, SubclassId);
     RemoveWindowSubclass(g_defView, DefViewProc, SubclassId); DestroyWindow(g_defView); g_icons.Reset(); ImageList_Destroy(images);

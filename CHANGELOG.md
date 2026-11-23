@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.16
+
+- Moved the native fence backdrop to a layered sibling directly below `SHELLDLL_DefView` (above the wallpaper `WorkerW`) so DWM composites Explorer's native icons, labels, and selection highlights cleanly over fences without copying icon pixels into the backdrop.
+- Switched normal Explorer paints behind `SHELLDLL_DefView` to pure native pass-through, eliminating icon dimming, ghosted label fragments, and selection-indicator corruption across rows of desktop icons.
+- Added automatic Z-order anchoring when `SHELLDLL_DefView` moves, resizes, or reorders, on-demand fence icon capture for drag previews via `WM_PRINTCLIENT`, and layout invalidation on item focus and selection changes for buffered OLED fade frames.
+
 ## 0.1.15
 
 - Icons whose bounding rectangles resize during a partial repaint clipped to a neighboring icon now retain their cached pixels and queue an uncovered-area repaint instead of dimming under the fence backdrop.

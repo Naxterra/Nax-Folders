@@ -26,6 +26,9 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "uuid.lib")
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "dcomp.lib")
 
 using namespace nax;
 
@@ -2460,7 +2463,10 @@ namespace
             QueueFrame();
         if ((message == WM_SIZE || message == WM_DPICHANGED || message == WM_DISPLAYCHANGE) && g_attached && g_layered && !g_renderBusy &&
             (g_backdrop.BehindView() || DesktopBackdrop::CanSitBehindView(g_defView)))
+        {
+            g_backdrop.ResetDeviceRetryCooldown();
             UpdateDesktopBackdrop();
+        }
         return result;
     }
 
@@ -2663,6 +2669,8 @@ namespace
             g_defView = defView;
             g_layered = (GetWindowLongPtrW(defView, GWL_EXSTYLE) & WS_EX_LAYERED) != 0;
             g_folderView = OpenDesktopFolderView();
+            // Sweep any orphaned backdrop windows from prior sessions before installing subclasses.
+            DesktopBackdrop::DestroyStaleWindows(g_defView);
             if (!SetWindowSubclass(g_defView, DefViewProc, SubclassId, 0))
             {
                 if (g_folderView) g_folderView->Release();
@@ -2724,7 +2732,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK NaxFoldersHookProc(int code, W
     return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
 {
     if (reason == DLL_PROCESS_ATTACH)
     {
@@ -2733,6 +2741,12 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         g_stateMessage = RegisterWindowMessageW(StateChangedMessage);
         g_detachMessage = RegisterWindowMessageW(DetachMessage);
         g_dragMessage = RegisterWindowMessageW(DragMessage);
+    }
+    else if (reason == DLL_PROCESS_DETACH && reserved != nullptr)
+    {
+        // During process termination, abandon COM and HWND handles without running DirectComposition
+        // Commit, COM Release, or DestroyWindow under the OS loader lock.
+        g_backdrop.Abandon();
     }
     return TRUE;
 }

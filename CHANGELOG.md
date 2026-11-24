@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.17
+
+- Switched the behind-`SHELLDLL_DefView` fence backdrop to DirectComposition with a premultiplied-alpha DXGI composition swap chain (`WS_EX_NOREDIRECTIONBITMAP`) so fences render visibly behind desktop icons and above the wallpaper `WorkerW` on Windows 11 24H2, 25H2, and 26H2 (`Progman` with `WS_EX_NOREDIRECTIONBITMAP`).
+- Added automatic Direct3D/DirectComposition device-loss recovery, swap-chain resize handling, and cleanup of any orphaned `NaxFoldersDesktopBackdrop` windows left under `SHELLDLL_DefView` or `Progman` from earlier sessions.
+
 ## 0.1.16
 
 - Moved the native fence backdrop to a layered sibling directly below `SHELLDLL_DefView` (above the wallpaper `WorkerW`) so DWM composites Explorer's native icons, labels, and selection highlights cleanly over fences without copying icon pixels into the backdrop.

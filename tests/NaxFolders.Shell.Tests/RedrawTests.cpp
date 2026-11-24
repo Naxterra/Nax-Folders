@@ -1341,7 +1341,7 @@ namespace
         HostedDesktop()
         {
             PreviousView = g_defView; PreviousList = g_list; PreviousAttached = g_attached;
-            Host = CreateWindowExW(0, L"STATIC", L"Simulated Progman", WS_POPUP, 0, 0, 600, 300, nullptr, nullptr, g_instance, nullptr);
+            Host = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW, L"STATIC", L"Simulated Progman", WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, 600, 300, nullptr, nullptr, g_instance, nullptr);
             Require(Host != nullptr, "simulated Progman creation failed");
             View = CreateWindowExW(WS_EX_LAYERED, L"STATIC", L"Simulated DefView", WS_CHILD, 0, 0, 600, 300, Host, nullptr, g_instance, nullptr);
             Require(View != nullptr, "simulated DefView creation failed");
@@ -1382,11 +1382,25 @@ namespace
         Reset();
         HostedDesktop desktop;
         Require(DesktopBackdrop::CanSitBehindView(desktop.View), "hosted DefView was not recognized as supporting a sibling backdrop");
+        // Verify orphaned backdrop windows from prior sessions under DefView or Progman are swept cleanly.
+        WNDCLASSEXW staleClass = {sizeof(staleClass)}; staleClass.lpfnWndProc = DefWindowProcW; staleClass.hInstance = g_instance; staleClass.lpszClassName = L"NaxFoldersDesktopBackdrop-999999";
+        RegisterClassExW(&staleClass);
+        HWND staleViewChild = CreateWindowExW(0, staleClass.lpszClassName, L"", WS_CHILD, 0, 0, 10, 10, desktop.View, nullptr, g_instance, nullptr);
+        HWND staleHostChild = CreateWindowExW(0, staleClass.lpszClassName, L"", WS_CHILD, 0, 0, 10, 10, desktop.Host, nullptr, g_instance, nullptr);
+        Require(staleViewChild != nullptr && staleHostChild != nullptr, "stale test backdrop creation failed");
+        DesktopBackdrop::DestroyStaleWindows(desktop.View);
+        Require(!IsWindow(staleViewChild) && !IsWindow(staleHostChild), "DestroyStaleWindows did not remove orphaned backdrop windows");
         Require(UpdateDesktopBackdrop(), "hosted UpdateDesktopBackdrop failed");
-        Require(g_backdrop.Ready() && g_backdrop.BehindView(), "backdrop did not enter BehindView mode");
+        Require(g_backdrop.Ready() && g_backdrop.BehindView() && g_backdrop.UsesDirectComposition(), "backdrop did not enter DirectComposition BehindView mode");
+        Require((GetWindowLongPtrW(g_backdrop.Window(), GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0, "DirectComposition backdrop lacked WS_EX_NOREDIRECTIONBITMAP");
         Require(GetParent(g_backdrop.Window()) == desktop.Host, "backdrop was not parented to DefView's host");
         Require(GetWindow(desktop.View, GW_HWNDNEXT) == g_backdrop.Window(), "backdrop was not placed directly below DefView");
         Require(GetWindow(g_backdrop.Window(), GW_HWNDNEXT) == desktop.Worker, "backdrop was not placed above the wallpaper WorkerW");
+        // Resize list and verify the DirectComposition swap chain resizes cleanly without error.
+        SetWindowPos(desktop.List, nullptr, 0, 0, 640, 320, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        Require(UpdateDesktopBackdrop() && g_backdrop.Ready(), "DirectComposition backdrop failed to resize swap chain");
+        SetWindowPos(desktop.List, nullptr, 0, 0, 600, 300, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        Require(UpdateDesktopBackdrop() && g_backdrop.Ready(), "DirectComposition backdrop failed to restore swap chain size");
         int initialUpdates = g_backdrop.Updates;
         g_icons.Revision += 10;
         Require(UpdateDesktopBackdrop() && g_backdrop.Updates == initialUpdates, "icon revision changes triggered backdrop redraws in BehindView mode");
